@@ -2,7 +2,9 @@
 param(
     [string] $Setup,
     [string] $ReportDirectory,
-    [switch] $RequireNoPython
+    [switch] $RequireNoPython,
+    [ValidateRange(1, 1800)] [int] $RuntimeTimeoutSeconds = 150,
+    [ValidateRange(1, 600)] [int] $ShortcutTimeoutSeconds = 35
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,7 +61,7 @@ try {
     }
 
     $smoke = Start-Process -FilePath $program -WindowStyle Hidden -PassThru -ArgumentList @('--smoke-test',"""$smokeFile""")
-    if (-not $smoke.WaitForExit(150000)) {
+    if (-not $smoke.WaitForExit($RuntimeTimeoutSeconds * 1000)) {
         Stop-Process -Id $smoke.Id -ErrorAction SilentlyContinue
         throw 'Таймаут проверки установленной программы.'
     }
@@ -73,7 +75,7 @@ try {
 
     $gui = Start-Process -FilePath $desktopLink -PassThru
     try {
-        $limit = [datetime]::UtcNow.AddSeconds(35)
+        $limit = [datetime]::UtcNow.AddSeconds($ShortcutTimeoutSeconds)
         do {
             Start-Sleep -Milliseconds 250
             $window = Get-Process -ErrorAction SilentlyContinue -Name RBTenderMonitor |

@@ -128,8 +128,9 @@ class Window(QMainWindow):
     def __init__(self, directory: Path | None = None) -> None:
         super().__init__()
         self.setWindowTitle("RB Tender Monitor")
-        self.resize(1440, 850)
         self.setMinimumSize(960, 640)
+        available = self.screen().availableGeometry()
+        self.resize(min(1440, available.width() - 16), min(850, available.height() - 40))
         self.settings: Settings | None = None
         self.profiles: list[SearchProfile] = []
         self.page = 0

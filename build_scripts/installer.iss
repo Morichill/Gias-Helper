@@ -8,7 +8,7 @@
 [Setup]
 AppId={{A04EDE97-DA4D-4664-AD80-EBA1FFDB95DB}
 AppName=RB Tender Monitor
-AppVersion=1.1.0
+AppVersion=1.1.1
 DefaultDirName={localappdata}\Programs\RB Tender Monitor
 DefaultGroupName=RB Tender Monitor
 DisableProgramGroupPage=yes
