@@ -8,23 +8,22 @@
 
 ## Установка
 
-| Система | Архитектура | Скачать v1.2.0 |
+| Система | Архитектура | Скачать v1.2.1 |
 |---|---|---|
-| Windows 11 | x86‑64 | [Setup-Windows-11-x64.exe](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/Setup-Windows-11-x64.exe), проверен на чистой Windows 11 без Python |
-| Windows 11 | ARM64 | [Setup-Windows-x64.exe](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/Setup-Windows-x64.exe), запуск через эмуляцию x64 |
-| Ubuntu 24.04 | x86‑64 | [rb-tender-monitor_1.2.0_amd64.deb](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/rb-tender-monitor_1.2.0_amd64.deb) |
-| Ubuntu 24.04 | ARM64 | [rb-tender-monitor_1.2.0_arm64.deb](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/rb-tender-monitor_1.2.0_arm64.deb) |
+| Windows 11 | x86‑64 и ARM64 через эмуляцию x64 | [Setup-Windows-x64.exe](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.1/Setup-Windows-x64.exe) |
+| Ubuntu 24.04 | x86‑64 | [rb-tender-monitor_1.2.1_amd64.deb](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.1/rb-tender-monitor_1.2.1_amd64.deb) |
+| Ubuntu 24.04 | ARM64 | [rb-tender-monitor_1.2.1_arm64.deb](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.1/rb-tender-monitor_1.2.1_arm64.deb) |
 
-[Страница релиза](https://github.com/Morichill/Gias-Helper/releases/tag/v1.2.0) · [SHA-256](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/SHA256SUMS.txt) · [Отчёт проверки](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/verification-report.md) · [Журналы проверки](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/verification-logs.zip)
+[Страница релиза](https://github.com/Morichill/Gias-Helper/releases/tag/v1.2.1) · [SHA-256](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.1/SHA256SUMS.txt) · [Отчёт проверки](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.1/verification-report.md) · [Журналы проверки](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.1/verification-logs.zip)
 
 Установщики включают Python, Qt и Chromium Headless Shell. Для мониторинга порталов требуется интернет. Windows-версия включает Tesseract и 7-Zip, пакет Ubuntu устанавливает системные зависимости через `apt`.
 
 **Windows.** Запустите скачанный установщик и откройте RB Tender Monitor через ярлык на рабочем столе или меню «Пуск». Удаление доступно через «Установленные приложения». Данные хранятся в `%LOCALAPPDATA%\RB Tender Monitor`.
 
-**Ubuntu.** Распакуйте артефакт и установите пакет из его каталога.
+**Ubuntu.** Выполните команду в каталоге со скачанным пакетом.
 
 ```bash
-sudo apt install "./rb-tender-monitor_1.2.0_$(dpkg --print-architecture).deb"
+sudo apt install "./rb-tender-monitor_1.2.1_$(dpkg --print-architecture).deb"
 ```
 
 Откройте RB Tender Monitor из меню приложений или выполните `rb-tender-monitor`. Для удаления используйте `sudo apt remove rb-tender-monitor`. База и архивы находятся в `~/.local/share/RB Tender Monitor`.
@@ -72,4 +71,4 @@ Windows-сборке нужны Inno Setup, 7-Zip и Tesseract. Проверки
 
 ## Выпуск новой версии
 
-Отправьте в GitHub тег `v*` для нужного коммита, например `v1.2.1`. GitHub Actions использует версию из тега для Windows и Ubuntu и публикует релиз после успешной проверки всех четырёх сред. Для обеих архитектур Windows в релиз входит один установщик x64, проверенный на ARM64 через эмуляцию. К релизу прикладываются `SHA256SUMS.txt`, отчёт и архив журналов. Запуски на `main` и вручную доступны для проверки сборки перед выпуском.
+Отправьте в GitHub тег версии для нужного коммита, например `v1.2.2`. GitHub Actions использует версию из тега для Windows и Ubuntu и публикует релиз после успешной проверки всех четырёх сред. Для обеих архитектур Windows в релиз входит один установщик x64, проверенный на ARM64 через эмуляцию. К релизу прикладываются `SHA256SUMS.txt`, отчёт и архив журналов. Запуски на `main` и вручную доступны для проверки сборки перед выпуском.
