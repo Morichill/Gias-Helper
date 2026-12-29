@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import sys
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 from PyInstaller.utils.hooks.qt import pyside6_library_info
@@ -16,11 +17,14 @@ for distribution in ("APScheduler", "keyring", "icalendar", "tzlocal"):
     datas += copy_metadata(distribution)
 hiddenimports = [
     "sqlalchemy.dialects.sqlite.aiosqlite", "sqlalchemy.dialects.sqlite.pysqlite",
-    "aiosqlite", "keyring.backends.Windows", "asyncio",
+    "aiosqlite", "asyncio",
     "apscheduler.schedulers.asyncio", "apscheduler.executors.asyncio",
     "apscheduler.jobstores.memory", "apscheduler.triggers.interval", "apscheduler.triggers.cron",
 ]
 hiddenimports += collect_submodules("alembic")
+hiddenimports += [
+    "keyring.backends.Windows" if sys.platform == "win32" else "keyring.backends.SecretService"
+]
 a = Analysis(
     [str(root / "build_scripts/entry.py")],
     pathex=[str(root)],
@@ -35,6 +39,6 @@ exe = EXE(
 )
 # Helper executables carry private DLLs. Keep them out of dependency analysis.
 helpers = []
-for name in ("chromium", "7zip", "tesseract"):
+for name in (("chromium", "7zip", "tesseract") if sys.platform == "win32" else ("chromium",)):
     helpers += Tree(str(assets / name), prefix=name, excludes=[".links", "INSTALLATION_COMPLETE"])
 app = COLLECT(exe, a.binaries, a.datas, helpers, strip=False, upx=False, name="RBTenderMonitor")

@@ -1,7 +1,8 @@
-"""Распознавание страниц без текстового слоя. Только локальные языковые пакеты Windows."""
+"""Локальное распознавание страниц без текстового слоя."""
 
 import asyncio
 import os
+import shutil
 import subprocess
 import threading
 from pathlib import Path
@@ -50,15 +51,27 @@ def recognize(data: bytes, index: int) -> str:
                 pixels = b"".join(pixels[i : i + w] for i in range(0, len(pixels), bitmap.stride))
         finally:
             document.close()
-    if executable := os.getenv("RB_BUNDLED_OCR"):
-        data_dir = Path(executable).with_name("tessdata")
+    bundled = os.getenv("RB_BUNDLED_OCR")
+    executable = bundled or (shutil.which("tesseract") if os.name != "nt" else None)
+    if executable:
+        command = [executable, "stdin", "stdout", "-l", "rus+eng"]
+        environment = os.environ.copy()
+        if bundled:
+            command.extend(("--tessdata-dir", str(Path(bundled).with_name("tessdata"))))
+        elif original := environment.get("LD_LIBRARY_PATH_ORIG"):
+            environment["LD_LIBRARY_PATH"] = original
+        else:
+            environment.pop("LD_LIBRARY_PATH", None)
         result = subprocess.run(
-            [executable, "stdin", "stdout", "--tessdata-dir", str(data_dir), "-l", "rus+eng"],
+            command,
             input=f"P5\n{w} {h}\n255\n".encode("ascii") + pixels,
             capture_output=True,
             check=True,
             timeout=45,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env=environment,
         )
         return result.stdout.decode("utf-8").strip()
-    return asyncio.run(_read(pixels, w, h))
+    if os.name == "nt":
+        return asyncio.run(_read(pixels, w, h))
+    raise RuntimeError("Установите Tesseract и языковые пакеты rus и eng")

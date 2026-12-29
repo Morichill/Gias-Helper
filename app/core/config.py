@@ -44,11 +44,10 @@ def api_key(provider: AIProvider) -> SecretStr | None:
     if provider in (AIProvider.OPENAI, AIProvider.DEEPSEEK):
         if value := os.getenv(f"{provider.value.upper()}_API_KEY"):
             return SecretStr(value)
-        if os.name == "nt":
-            from app.core.credentials import stored_key
+        from app.core.credentials import stored_key
 
-            if value := stored_key(provider.value):
-                return SecretStr(value)
+        if value := stored_key(provider.value):
+            return SecretStr(value)
     return None
 
 

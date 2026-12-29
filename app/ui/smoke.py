@@ -58,8 +58,8 @@ def run_smoke(output: Path) -> int:
         window.show()
 
         async def verify() -> dict[str, Any]:
+            import subprocess
             from asyncio import to_thread
-            from subprocess import CREATE_NO_WINDOW, run
 
             from sqlalchemy import text
 
@@ -68,11 +68,11 @@ def run_smoke(output: Path) -> int:
             browser_version = await browser()
             if "RB_BUNDLED_7ZIP" in os.environ:
                 await to_thread(
-                    run,
+                    subprocess.run,
                     [os.environ["RB_BUNDLED_7ZIP"], "i"],
                     check=True,
                     capture_output=True,
-                    creationflags=CREATE_NO_WINDOW,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             return {"schema": version, "chromium": browser_version}
 

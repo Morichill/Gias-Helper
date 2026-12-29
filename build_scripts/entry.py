@@ -1,4 +1,4 @@
-"""Точка входа автономного приложения Windows."""
+"""Точка входа автономного приложения."""
 
 import os
 import sys
@@ -9,8 +9,9 @@ from pathlib import Path
 def main() -> None:
     bundle = Path(__file__).parent
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(bundle / "chromium")
-    os.environ["RB_BUNDLED_7ZIP"] = str(bundle / "7zip" / "7z.exe")
-    os.environ["RB_BUNDLED_OCR"] = str(bundle / "tesseract" / "tesseract.exe")
+    if sys.platform == "win32":
+        os.environ["RB_BUNDLED_7ZIP"] = str(bundle / "7zip" / "7z.exe")
+        os.environ["RB_BUNDLED_OCR"] = str(bundle / "tesseract" / "tesseract.exe")
     if len(sys.argv) > 2 and sys.argv[1] == "--smoke-test":
         from app.ui.smoke import run_smoke
 
@@ -38,10 +39,11 @@ if __name__ == "__main__":
 
         with log.open("a", encoding="utf-8") as error_log:
             traceback.print_exc(file=error_log)
-        ctypes.windll.user32.MessageBoxW(
-            None,
-            f"Не удалось запустить RB Tender Monitor. Журнал: {log}",
-            "RB Tender Monitor",
-            0x10,
-        )
+        if sys.platform == "win32":
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                f"Не удалось запустить RB Tender Monitor. Журнал: {log}",
+                "RB Tender Monitor",
+                0x10,
+            )
         raise SystemExit(1) from None
