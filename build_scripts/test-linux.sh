@@ -45,4 +45,5 @@ sudo apt-get purge -y rb-tender-monitor | tee "$report/uninstall.log"
 test ! -e /usr/bin/rb-tender-monitor && test ! -e "$desktop"
 test ! -e /opt/rb-tender-monitor/RBTenderMonitor
 sha256sum "$package" > "$report/sha256.txt"
-printf 'installation=passed\ndesktop_launch=passed\nchromium=passed\nuninstall=passed\narchitecture=%s\n' +    "$(dpkg --print-architecture)" > "$report/results.txt"
+printf 'installation=passed\ndesktop_launch=passed\nchromium=passed\nuninstall=passed\narchitecture=%s\n' \
+    "$(dpkg --print-architecture)" > "$report/results.txt"

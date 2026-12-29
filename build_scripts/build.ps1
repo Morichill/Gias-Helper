@@ -3,7 +3,8 @@ param(
     [string] $Python,
     [string] $Inno,
     [string] $SevenZip = (Join-Path $env:ProgramFiles '7-Zip'),
-    [string] $Tesseract = (Join-Path $env:ProgramFiles 'Tesseract-OCR')
+    [string] $Tesseract = (Join-Path $env:ProgramFiles 'Tesseract-OCR'),
+    [ValidatePattern('^[0-9][A-Za-z0-9.+~-]*$')] [string] $Version
 )
 
 $ErrorActionPreference = 'Stop'
@@ -76,7 +77,9 @@ try {
     Invoke-BuildTool $Python @('-m','PyInstaller','--noconfirm','--distpath',$payloadRoot,
         '--workpath',(Join-Path $project 'build\pyinstaller'),(Join-Path $PSScriptRoot 'build_exe.spec'))
     $payload = Join-Path $payloadRoot 'RBTenderMonitor'
-    Invoke-BuildTool $Inno @("/DPayload=$payload","/DOutput=$output",(Join-Path $PSScriptRoot 'installer.iss'))
+    $innoArguments = @("/DPayload=$payload","/DOutput=$output")
+    if ($Version) { $innoArguments += "/DAppBuildVersion=$Version" }
+    Invoke-BuildTool $Inno ($innoArguments + (Join-Path $PSScriptRoot 'installer.iss'))
     Get-FileHash -LiteralPath (Join-Path $output 'Setup.exe') -Algorithm SHA256
 } finally {
     $env:PLAYWRIGHT_BROWSERS_PATH = $oldBrowserPath

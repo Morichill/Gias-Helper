@@ -5,7 +5,12 @@ cd "$(dirname "$0")/.."
 python=${PYTHON:-python3}
 arch=$(dpkg --print-architecture)
 case "$arch" in amd64|arm64) ;; *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; esac
-version=$(sed -n 's/^AppVersion=//p' build_scripts/installer.iss | tr -d '\r')
+version=${RB_RELEASE_VERSION:-$(tr -d '\r' < build_scripts/installer.iss | sed -n 's/^  #define AppBuildVersion "\([^"]*\)"$/\1/p')}
+[[ "$version" =~ ^[0-9][A-Za-z0-9.+~-]*$ ]] || { echo "Invalid package version: $version" >&2; exit 1; }
+# Debian sorts versions containing a tilde before the corresponding stable version.
+upstream=${version%%+*}
+version="${upstream/-/\~}${version#"$upstream"}"
+version=${version//-/.}
 assets="$PWD/build/linux-assets"
 output="$PWD/dist/linux"
 package="$output/rb-tender-monitor_${version}_${arch}.deb"

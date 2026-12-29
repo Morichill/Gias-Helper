@@ -3,6 +3,7 @@ name: Installers
 on:
   push:
     branches: [main]
+    tags: ['v*']
     paths: ['app/**', 'build_scripts/**', 'requirements.txt', '.github/workflows/installers.yml']
   workflow_dispatch:
 
@@ -10,7 +11,28 @@ permissions:
   contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        name: Resolve installer version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version=${GITHUB_REF_NAME#v}
+          else
+            version=$(sed -n 's/^  #define AppBuildVersion "\([^"]*\)"$/\1/p' build_scripts/installer.iss)
+          fi
+          if [[ ! "$version" =~ ^[0-9][A-Za-z0-9.+~-]*$ ]]; then
+            echo "Invalid installer version: $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   linux:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +54,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb xauth xdotool dbus-x11 libglib2.0-bin
       - run: bash build_scripts/build-linux.sh
+        env:
+          RB_RELEASE_VERSION: ${{ needs.version.outputs.version }}
       - run: bash build_scripts/test-linux.sh dist/linux/*.deb dist/linux-verification
       - uses: actions/upload-artifact@v4
         if: always()
@@ -40,8 +64,10 @@ jobs:
           path: |
             dist/linux/*.deb
             dist/linux-verification/
+          compression-level: 0
 
   windows:
+    needs: version
     runs-on: windows-2025
     timeout-minutes: 35
     steps:
@@ -56,22 +82,27 @@ jobs:
           choco install innosetup -y --no-progress
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           choco install tesseract -y --no-progress
-      - run: .\build_scripts\build.ps1 -Python (Get-Command python.exe).Source
+      - run: .\build_scripts\build.ps1 -Python (Get-Command python.exe).Source -Version $env:RB_RELEASE_VERSION
+        env:
+          RB_RELEASE_VERSION: ${{ needs.version.outputs.version }}
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
           path: dist/installer/Setup.exe
+          if-no-files-found: error
+          compression-level: 0
       - run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build_scripts\test_installer.ps1 -ReportDirectory dist/verification -RuntimeTimeoutSeconds 600 -ShortcutTimeoutSeconds 120
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: windows-x64-verification
-          path: dist/verification/
+          path: |
+            dist/verification/*.json
+            dist/verification/*.log
 
   windows-arm:
     needs: windows
-    if: ${{ always() && !cancelled() }}
     runs-on: windows-11-arm
     timeout-minutes: 25
     steps:
@@ -87,4 +118,76 @@ jobs:
         if: always()
         with:
           name: windows-arm64-verification
-          path: dist/verification/
+          path: |
+            dist/verification/*.json
+            dist/verification/*.log
+
+  verification:
+    needs: [version, linux, windows, windows-arm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/verified-artifacts
+      - name: Verify the tested installers and write the release report
+        env:
+          RB_RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python3 build_scripts/release_report.py dist/verified-artifacts dist/release
+          cat dist/release/verification-report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-verification
+          path: |
+            dist/release/SHA256SUMS.txt
+            dist/release/verification-report.md
+            dist/release/verification-logs.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: release-bundle
+          path: dist/release/
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: verification
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency: release-${{ github.ref }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/release
+      - name: Publish the verified GitHub release
+        working-directory: dist/release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          tag=$GITHUB_REF_NAME
+          if is_draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            if [[ "$is_draft" == false ]]; then
+              echo "Release $tag is already published."
+              exit 0
+            fi
+          else
+            options=()
+            tag_core=${tag%%+*}
+            if [[ "$tag_core" == *-* || "$tag_core" == *~* ]]; then
+              options+=(--prerelease)
+            fi
+            gh release create "$tag" --verify-tag --draft --title "RB Tender Monitor $tag" \
+              --notes-file verification-report.md "${options[@]}"
+          fi
+          gh release upload "$tag" Setup-Windows-x64.exe ./*.deb SHA256SUMS.txt \
+            verification-report.md verification-logs.zip --clobber
+          gh release edit "$tag" --draft=false --verify-tag

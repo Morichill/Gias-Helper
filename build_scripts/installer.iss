@@ -4,11 +4,14 @@
 #ifndef Output
   #error Output must point to the installer directory
 #endif
+#ifndef AppBuildVersion
+  #define AppBuildVersion "1.2.0"
+#endif
 
 [Setup]
 AppId={{A04EDE97-DA4D-4664-AD80-EBA1FFDB95DB}
 AppName=RB Tender Monitor
-AppVersion=1.2.0
+AppVersion={#AppBuildVersion}
 DefaultDirName={localappdata}\Programs\RB Tender Monitor
 DefaultGroupName=RB Tender Monitor
 DisableProgramGroupPage=yes
