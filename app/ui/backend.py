@@ -11,9 +11,11 @@ from sqlalchemy import or_, select
 
 from app.analyzer.models import Report
 from app.analyzer.service import AnalysisService
+from app.core.bid import BidPlan
 from app.core.calendar_events import DEADLINES, deadlines
 from app.core.config import Settings
 from app.core.credentials import save_key
+from app.core.market import MarketSource, local_market, online_market
 from app.core.monitor_service import TenderMonitorService
 from app.core.scheduler import MonitorScheduler
 from app.database import repository as repo
@@ -214,6 +216,23 @@ class Backend(QThread):
     async def workflow(self, key: int, value: Workflow) -> None:
         async with self.db.write() as session:
             await repo.set_workflow(session, key, value)
+
+    async def save_bid(self, key: int, expected: BidPlan | None, plan: BidPlan) -> BidPlan:
+        async with self.db.write() as session:
+            await repo.save_bid_plan(session, key, expected, plan)
+        return plan
+
+    async def market(self, query: str, online: bool) -> tuple[list[MarketSource], str]:
+        if online:
+            sources, errors = await online_market(self.db, query)
+            suffix = " · ".join(errors[:3])
+            caption = "Порталы · до 12 карточек на площадку"
+        else:
+            sources = await local_market(self.db, query)
+            suffix = ""
+            caption = "Локальный архив · до 500 источников"
+        message = f"{caption} · найдено {len(sources)}"
+        return sources, f"{message} · {suffix}" if suffix else message
 
     async def profile(self, data: ProfileData, key: int | None) -> None:
         async with self.db.write() as session:

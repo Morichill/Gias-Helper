@@ -45,13 +45,16 @@ from PySide6.QtWidgets import (
 
 from app.analyzer.models import Report
 from app.analyzer.rules import LABELS
+from app.core.bid import CHECKS, DECISIONS, BidPlan
 from app.core.config import MINSK, Settings
 from app.database.models import SearchProfile, Tender
 from app.database.types import Portal, Workflow
 
 from .backend import PAGE_SIZE, Backend, UiLog
+from .bid import BidDialog
 from .calendar import CalendarTab
 from .forms import ProfileDialog, SettingsForm
+from .market import MarketPage
 from .theme import STYLE
 
 WORKFLOWS = {
@@ -62,7 +65,10 @@ WORKFLOWS = {
 }
 PORTALS = {Portal.GIAS: "ГИАС", Portal.GOSZAKUPKI: "Госзакупки"}
 
-SECTIONS = ("Закупки", "Анализ лотов", "Календарь", "Поисковые профили", "Настройки и журнал")
+SECTIONS = (
+    "Закупки", "Анализ лотов", "Календарь", "Поисковые профили", "Настройки и журнал",
+    "Исследование рынка",
+)
 
 
 def label(text: str, role: str = "", *, wrap: bool = False) -> QLabel:
@@ -138,6 +144,7 @@ class Window(QMainWindow):
         self.selected: int | None = None
         self.row: Tender | None = None
         self.report: Report | None = None
+        self.bid_dialog: BidDialog | None = None
         self.alert_id: int | None = None
         self.running = False
         self.exiting = False
@@ -250,6 +257,12 @@ class Window(QMainWindow):
         self.tabs.addTab(self.calendar, "Календарь сроков")
         self.build_profiles()
         self.build_settings()
+        self.market = MarketPage()
+        self.market.setEnabled(False)
+        self.market.search_requested.connect(
+            lambda query, online: self.worker.submit("market", self.worker.market, query, online)
+        )
+        self.tabs.addTab(self.market, "Исследование рынка")
         self.navigation.setCurrentRow(0)
         self.find_action = QAction("Поиск по ленте", self)
         self.find_action.setShortcut(QKeySequence.StandardKey.Find)
@@ -377,6 +390,12 @@ class Window(QMainWindow):
         self.recheck = button("Пересчитать анализ", self.reanalyze)
         self.recheck.setEnabled(False)
         line.addWidget(self.recheck)
+        self.bid_button = button("Подготовить заявку", self.open_bid, primary=True)
+        self.bid_button.setEnabled(False)
+        line.addWidget(self.bid_button)
+        self.market_button = button("Сравнить цены", self.open_market)
+        self.market_button.setEnabled(False)
+        line.addWidget(self.market_button)
         layout.addLayout(line)
         self.details = QTextBrowser(openExternalLinks=True)
         self.evidence = QTextBrowser()
@@ -437,6 +456,7 @@ class Window(QMainWindow):
         self.tabs.addTab(widget, "Настройки и логи")
 
     def ready(self) -> None:
+        self.market.setEnabled(True)
         self.loaded = True
         self.tabs.setEnabled(True)
         self.run_button.setEnabled(True)
@@ -518,8 +538,15 @@ class Window(QMainWindow):
                 self.details.clear()
                 self.evidence.clear()
                 self.recheck.setEnabled(False)
+                self.bid_button.setEnabled(False)
+                self.market_button.setEnabled(False)
         else:
             self.update_feed_actions()
+            if self.row and any(
+                row.id == self.row.id and row.revision != self.row.revision
+                for row in rows[:PAGE_SIZE]
+            ):
+                self.select(self.row.id)
         self.back.setEnabled(self.page > 0)
         self.forward.setEnabled(len(rows) > PAGE_SIZE)
         self.page_label.setText(f"Страница {self.page + 1}")
@@ -573,6 +600,9 @@ class Window(QMainWindow):
         self.row = None
         self.report = None
         self.recheck.setEnabled(False)
+        self.bid_button.setEnabled(False)
+        self.market_button.setEnabled(False)
+        self.bid_button.setText("Подготовить заявку")
         self.disable_feed_actions()
         self.update_preview(None)
         self.preview_number.setText("Открываем карточку…")
@@ -607,6 +637,9 @@ class Window(QMainWindow):
 
     def show_detail(self, row: Tender, report: Report | None) -> None:
         self.row, self.report = row, report
+        self.bid_button.setEnabled(True)
+        self.market_button.setEnabled(True)
+        self.update_bid_caption()
         self.analysis_label.setText(f"№ {row.external_id} · {PORTALS[row.portal]}")
         self.details.setHtml(display_report(row, report))
         self.recheck.setEnabled(row.processed_revision == row.revision)
@@ -624,6 +657,47 @@ class Window(QMainWindow):
             self.lot_filter.addItem("Лот " + lot, lot)
         self.lot_filter.blockSignals(False)
         self.render_evidence()
+
+    def update_bid_caption(self) -> None:
+        text = "Подготовить заявку"
+        if self.row and self.row.bid_plan:
+            plan = BidPlan.model_validate(self.row.bid_plan)
+            if plan.revision == self.row.revision:
+                text = f"Заявка · {DECISIONS[plan.decision]} · {len(set(plan.checked))}/{len(CHECKS)}"
+            else:
+                text = "Заявка · проверить новую редакцию"
+        self.bid_button.setText(text)
+
+    def open_market(self) -> None:
+        if not self.row or not self.market.local.isEnabled():
+            return
+        lot_number = self.lot_filter.currentData()
+        positions = [item for item in self.row.lots if item.lot_number == lot_number]
+        item = positions[0] if len(positions) == 1 else None
+        self.market.query.setText(item.name if item else self.row.title)
+        if not self.market.sources and not self.market.subject.text():
+            self.market.subject.setText(self.market.query.text())
+            if item and item.quantity is not None:
+                self.market.amount.setText(f"{item.quantity.normalize():f}")
+                self.market.unit.setText(item.unit or "")
+        self.tabs.setCurrentWidget(self.market)
+        self.market.search(False)
+
+    def open_bid(self) -> None:
+        if self.row is None or self.exiting or self.bid_dialog is not None:
+            return
+        tender = self.row
+        lots = [self.lot_filter.itemData(i) for i in range(1, self.lot_filter.count())]
+        dialog = BidDialog(self, tender, lots, PORTALS[tender.portal])
+        self.bid_dialog = dialog
+        dialog.save_requested.connect(
+            lambda plan: self.worker.submit(
+                "bid", self.worker.save_bid, tender.id, dialog.original, plan
+            )
+        )
+        dialog.exec()
+        self.bid_dialog = None
+        dialog.deleteLater()
 
     def reanalyze(self) -> None:
         if self.selected is not None:
@@ -680,7 +754,9 @@ class Window(QMainWindow):
         self.worker.submit("settings", self.worker.settings, settings, secret)
 
     def complete(self, name: str, data: Any) -> None:
-        if name == "snapshot":
+        if name == "market":
+            self.market.show_results(*data)
+        elif name == "snapshot":
             settings, self.profiles, events, logs, next_run = data
             if self.settings is None or self.settings != settings:
                 self.form.populate(settings)
@@ -715,6 +791,12 @@ class Window(QMainWindow):
             if name.startswith("analysis"):
                 self.refresh_feed()
                 self.statusBar().showMessage("Анализ обновлён")
+        elif name == "bid" and (dialog := self.bid_dialog):
+            dialog.accept()
+            if self.row and self.row.id == dialog.tender.id:
+                self.row.bid_plan = data.model_dump(mode="json")
+                self.update_bid_caption()
+            self.statusBar().showMessage("Подготовка заявки сохранена")
         elif name in ("profile", "workflow", "settings"):
             if name == "settings":
                 self.form.save.setEnabled(True)
@@ -729,10 +811,16 @@ class Window(QMainWindow):
         self.logs.appendPlainText(text)
 
     def failure(self, name: str, message: str) -> None:
+        if name == "market":
+            self.market.show_results(self.market.results, message)
         self.append_log(f"Ошибка · {message}")
         self.statusBar().showMessage(message)
         if name == "settings":
             self.form.save.setEnabled(True)
+        if name == "bid" and self.bid_dialog:
+            self.bid_dialog.set_pending(False)
+            if self.selected == self.bid_dialog.tender.id:
+                self.worker.submit(f"detail:{self.selected}", self.worker.detail, self.selected)
         if name.startswith("analysis") and self.row:
             self.recheck.setEnabled(self.row.processed_revision == self.row.revision)
         if name == "startup":

@@ -81,6 +81,8 @@ def run_smoke(output: Path) -> int:
                 assert isinstance(result, dict)
                 status.update(result)
                 status["tabs"] = window.tabs.count()
+                status["seller"] = window.bid_button.text() == "Подготовить заявку"
+                status["buyer"] = window.tabs.indexOf(window.market) >= 0
                 try:
                     status["ocr"] = verify_ocr()
                     if "ЗАКУПК" not in status["ocr"].upper():
@@ -109,4 +111,10 @@ def run_smoke(output: Path) -> int:
             window.worker.wait(8000)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
-    return int("error" in status or status.get("tabs") != 5 or not status.get("chromium"))
+    return int(
+        "error" in status
+        or status.get("tabs") != 6
+        or not status.get("chromium")
+        or not status.get("seller")
+        or not status.get("buyer")
+    )

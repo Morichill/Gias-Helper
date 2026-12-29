@@ -12,6 +12,7 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.bid import BidPlan
 from app.core.config import Settings
 
 from .models import (
@@ -27,6 +28,20 @@ from .models import (
 )
 from .schemas import ProfileData, TenderData
 from .types import DownloadState, LogLevel, Portal, Workflow, utc_now
+
+
+async def save_bid_plan(
+    session: AsyncSession, key: int, expected: BidPlan | None, plan: BidPlan
+) -> None:
+    row = await session.get(Tender, key)
+    if row is None:
+        raise ValueError("Закупка удалена.")
+    if row.revision != plan.revision:
+        raise ValueError("Закупка обновилась. Скопируйте заметки, закройте и откройте подготовку заново.")
+    current = BidPlan.model_validate(row.bid_plan) if row.bid_plan is not None else None
+    if current != expected:
+        raise ValueError("Подготовка изменена в другом окне. Откройте актуальную карточку.")
+    row.bid_plan = plan.model_dump(mode="json")
 
 
 async def load_settings(session: AsyncSession) -> Settings:

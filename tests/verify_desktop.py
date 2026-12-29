@@ -9,8 +9,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from icalendar import Calendar
-from PySide6.QtCore import QDate
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QDate, Qt, QTimer
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from app.core.calendar_events import export_ics
 from app.database.types import utc_now
@@ -33,7 +33,7 @@ def exercise(app: QApplication, window: Window, output: Path, live: bool) -> Non
         return item.text() if item else ""
 
     wait(app, lambda: window.feed_table.rowCount() > 0 and bool(window.calendar.events))
-    assert window.tabs.count() == 5
+    assert window.tabs.count() == 6
     window.search.setText("4991996")
     wait(
         app,
@@ -58,6 +58,46 @@ def exercise(app: QApplication, window: Window, output: Path, live: bool) -> Non
     window.evidence_filter.setCurrentIndex(index)
     assert "120 календарных дней" in window.evidence.toPlainText()
     window.grab().save(str(output / "analysis.png"))
+    with TemporaryDirectory() as temporary:
+        bid_export = Path(temporary) / "Заявка.txt"
+
+        def fill_bid() -> None:
+            dialog = window.bid_dialog
+            if dialog is not None:
+                dialog.lots.item(0).setCheckState(Qt.CheckState.Checked)
+                dialog.decision.setCurrentIndex(dialog.decision.findData("prepare"))
+                dialog.price.setText("1000,01")
+                dialog.costs.setText("800,01")
+                dialog.checks["requirements"].setChecked(True)
+                dialog.notes.setPlainText("Проверить срок доставки")
+                dialog.grab().save(str(output / "bid.png"))
+                with patch.object(QFileDialog, "getSaveFileName", return_value=(str(bid_export), "")):
+                    dialog.export.click()
+                dialog.save.click()
+
+        QTimer.singleShot(0, fill_bid)
+        window.bid_button.click()
+        assert window.row and window.row.bid_plan
+        assert window.row.bid_plan["notes"] == "Проверить срок доставки"
+        assert "1/5" in window.bid_button.text()
+        assert "200.00 BYN" in bid_export.read_text(encoding="utf-8-sig")
+    window.tabs.setCurrentWidget(window.market)
+    window.market.query.setText("4991996")
+    window.market.local.click()
+    wait(app, window.market.local.isEnabled)
+    assert any(source.kind == "document" for source in window.market.results)
+    assert any(source.kind == "budget" for source in window.market.results)
+    window.market.filter.setCurrentIndex(1)
+    window.market.results_table.selectAll()
+    window.market.add_selected()
+    assert window.market.sources and all(source.kind == "budget" for source in window.market.sources)
+    window.market.subject.setText("Сравнение лотов закупки № 4991996")
+    window.grab().save(str(output / "market.png"))
+    with TemporaryDirectory() as temporary:
+        target = Path(temporary) / "Конъюнктура.txt"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(target), "")):
+            window.market.export_study()
+        assert "4991996" in target.read_text(encoding="utf-8-sig")
     window.navigation.setCurrentRow(2)
     assert window.tabs.currentIndex() == 2
     window.calendar.calendar.setSelectedDate(QDate(2027, 1, 15))
@@ -119,7 +159,7 @@ def exercise(app: QApplication, window: Window, output: Path, live: bool) -> Non
     if window.can_hide():
         window.restore()
         wait(app, window.isVisible)
-    print("Пять вкладок, анализ реальной закупки, статус, расписание и ICS проверены.")
+    print("Шесть разделов, подготовка заявки, поиск цен и документов, расписание и ICS проверены.")
     print("Системный трей доступен:", window.tray.isVisible())
 
 

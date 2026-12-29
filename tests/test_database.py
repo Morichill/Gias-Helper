@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
+from app.core.bid import BidPlan
 from app.core.config import MINSK, AIProvider, Schedule, Settings, api_key
 from app.database import repository as repo
 from app.database.connection import Database
@@ -98,7 +99,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await session.scalar(text("PRAGMA journal_mode")), "wal")
                 self.assertEqual(await session.scalar(text("PRAGMA foreign_keys")), 1)
                 self.assertEqual(
-                    await session.scalar(text("SELECT version_num FROM alembic_version")), "0003"
+                    await session.scalar(text("SELECT version_num FROM alembic_version")), "0004"
                 )
                 self.assertEqual(await repo.load_settings(session), settings)
                 payload = await session.scalar(text("SELECT payload FROM app_settings"))
@@ -120,6 +121,26 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             day = timedelta(days=1)
             self.assertFalse(await repo.deadlines(session, DEADLINE - day, DEADLINE))
             self.assertEqual(await repo.deadlines(session, DEADLINE, DEADLINE + day), [row])
+
+    async def test_bid_plan_survives_portal_update_and_rejects_stale_saves(self) -> None:
+        plan = BidPlan(
+            revision=1, decision="prepare", lots=("1",), checked=("requirements",),
+            price=Decimal("1000.01"), costs=Decimal("800.01"), notes="Запросить паспорт изделия",
+        )
+        self.assertEqual(plan.estimate, "Прибыль 200.00 BYN · Маржа 20.00%")
+        async with self.db.write() as session:
+            tender = (await repo.save_tender(session, CARD)).tender
+            key = tender.id
+            await repo.save_bid_plan(session, key, None, plan)
+        async with self.db.write() as session:
+            with self.assertRaisesRegex(ValueError, "в другом окне"):
+                await repo.save_bid_plan(session, key, None, plan)
+            await repo.save_tender(session, CARD.model_copy(update={"title": "Уточнённая закупка"}))
+        async with self.db.write() as session:
+            row = await repo.get_tender(session, key)
+            self.assertEqual(BidPlan.model_validate(row.bid_plan), plan)
+            with self.assertRaisesRegex(ValueError, "Закупка обновилась"):
+                await repo.save_bid_plan(session, key, plan, plan)
 
     async def test_duplicate_and_changed_docs(self) -> None:
         async with self.db.write() as session:

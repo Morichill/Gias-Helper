@@ -97,6 +97,7 @@ class Tender(Timestamped, Base):
     score: Mapped[int | None]
     recommendation: Mapped[str | None]
     analysis: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    bid_plan: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
     folder_path: Mapped[str | None]
     zip_path: Mapped[str | None]
     processed_revision: Mapped[int | None]

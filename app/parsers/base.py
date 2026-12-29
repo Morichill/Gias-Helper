@@ -195,6 +195,9 @@ class BaseTenderParser(Network, ABC):
         buyer_unps: list[str],
         buyer_names: list[str],
         only_active: bool = True,
+        *,
+        max_cards: int | None = None,
+        match_keywords: bool = True,
     ) -> list[ParsedTender]:
         self.errors.clear()
         terms = [norm(k) for k in keywords if k.strip()]
@@ -221,6 +224,8 @@ class BaseTenderParser(Network, ABC):
             for url in urls:
                 if url in visited:
                     continue
+                if max_cards is not None and len(visited) >= max_cards:
+                    break
                 visited.add(url)
                 try:
                     card = await self.fetch_tender_details(url)
@@ -229,7 +234,7 @@ class BaseTenderParser(Network, ABC):
                     continue
                 if only_active and not card.active:
                     continue
-                if terms and not any(k in card.searchable for k in terms):
+                if match_keywords and terms and not any(k in card.searchable for k in terms):
                     continue
                 if (
                     (unps or names)
