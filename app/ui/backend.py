@@ -15,15 +15,22 @@ from app.core.bid import BidPlan
 from app.core.calendar_events import DEADLINES, deadlines
 from app.core.config import Settings
 from app.core.credentials import save_key
-from app.core.market import MarketSource, local_market, online_market
+from app.core.market import (
+    ArchiveReference,
+    MarketSource,
+    archived_market_file,
+    local_market,
+    online_market,
+)
 from app.core.monitor_service import TenderMonitorService
+from app.core.portfolio import FollowUp, PortfolioEntry
 from app.core.scheduler import MonitorScheduler
+from app.core.text import norm
 from app.database import repository as repo
 from app.database.connection import Database
-from app.database.models import Tender, TenderMatch
+from app.database.models import Tender, TenderMatch, TenderRevision
 from app.database.schemas import ProfileData
-from app.database.types import Portal, Workflow, utc_now
-from app.parsers.base import norm
+from app.database.types import Workflow, utc_now
 
 PAGE_SIZE = 100
 
@@ -52,6 +59,7 @@ class Backend(QThread):
         self.loop = asyncio.get_running_loop()
         self.stop = asyncio.Event()
         self.tasks: set[asyncio.Task[Any]] = set()
+        self.market_search: asyncio.Task[Any] | None = None
         self.idle = asyncio.Event()
         self.idle.set()
         self.running = False
@@ -75,7 +83,24 @@ class Backend(QThread):
 
     def shutdown(self) -> None:
         self.closing = True
-        self.loop.call_soon_threadsafe(self.stop.set)
+        self.loop.call_soon_threadsafe(self.stop_worker)
+
+    def stop_worker(self) -> None:
+        self.cancel_market_search()
+        self.stop.set()
+
+    def cancel_market(self) -> None:
+        self.loop.call_soon_threadsafe(self.cancel_market_search)
+
+    def cancel_market_search(self) -> None:
+        if self.market_search is not None:
+            self.market_search.cancel()
+
+    def finish_market_search(self, task: asyncio.Task[Any]) -> None:
+        if self.market_search is task:
+            self.market_search = None
+        if task.cancelled() and not self.closing:
+            self.completed.emit("market", (None, "Поиск отменён"))
 
     def submit(
         self, name: str, action: Callable[..., Coroutine[Any, Any, Any]], *args: Any
@@ -97,6 +122,9 @@ class Backend(QThread):
             task = self.loop.create_task(execute())
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
+            if name == "market":
+                self.market_search = task
+                task.add_done_callback(self.finish_market_search)
 
         self.loop.call_soon_threadsafe(start)
 
@@ -159,50 +187,32 @@ class Backend(QThread):
         async with self.db.read() as session:
             profiles = await repo.list_profiles(session)
             settings = await repo.load_settings(session)
-            query = select(Tender).where(or_(*(getattr(Tender, k).is_not(None) for k in DEADLINES)))
+            query = select(Tender).where(
+                or_(Tender.follow_up.is_not(None), *(getattr(Tender, k).is_not(None) for k in DEADLINES))
+            )
             events = deadlines(list(await session.scalars(query)))
             logs = await repo.recent_logs(session, 200)
         return settings, profiles, events, logs, self.scheduler.next_run()
 
-    async def feed(
-        self, search: str, portal: Portal | None, status: Workflow | None, page: int
-    ) -> list[Tender]:
-        query = select(Tender)
-        if portal:
-            query = query.where(Tender.portal == portal)
-        if status:
-            query = query.where(Tender.workflow == status)
-        if search.strip():
-            terms = norm(search)
-            # SQLite lower() ограничен ASCII. Нормализация выполняется в Python.
-            async with self.db.read() as session:
-                rows = list(
-                    await session.execute(
-                        query.with_only_columns(
-                            Tender.id,
-                            Tender.title,
-                            Tender.external_id,
-                            Tender.buyer_name,
-                            Tender.buyer_unp,
-                        )
-                    )
-                )
-                ids = [
-                    r.id
-                    for r in reversed(sorted(rows, key=lambda r: r.id))
-                    if terms
-                    in norm(" ".join((r.title, r.external_id, r.buyer_name, r.buyer_unp or "")))
-                ]
-                query = query.where(
-                    Tender.id.in_(ids[page * PAGE_SIZE : (page + 1) * PAGE_SIZE + 1])
-                )
-                return list(await session.scalars(query.order_by(Tender.id.desc())))
+    async def portfolio(self) -> list[PortfolioEntry]:
         async with self.db.read() as session:
-            return list(
-                await session.scalars(
-                    query.order_by(Tender.id.desc()).offset(page * PAGE_SIZE).limit(PAGE_SIZE + 1)
-                )
-            )
+            return await repo.list_portfolio(session)
+
+    async def save_tracking(
+        self, key: int, expected: FollowUp | None, tracking: FollowUp | None
+    ) -> int:
+        async with self.db.write() as session:
+            await repo.save_follow_up(session, key, expected, tracking)
+        return key
+
+    async def revision_history(self, key: int) -> tuple[Tender, list[TenderRevision]]:
+        async with self.db.read() as session:
+            row = await session.get_one(Tender, key)
+            return row, await repo.history(session, key)
+
+    async def feed(self, filters: repo.FeedFilters, page: int) -> list[Tender]:
+        async with self.db.read() as session:
+            return await repo.browse_feed(session, filters, utc_now(), page * PAGE_SIZE, PAGE_SIZE + 1)
 
     async def detail(self, key: int) -> tuple[Tender, Report | None]:
         async with self.db.read() as session:
@@ -222,17 +232,23 @@ class Backend(QThread):
             await repo.save_bid_plan(session, key, expected, plan)
         return plan
 
-    async def market(self, query: str, online: bool) -> tuple[list[MarketSource], str]:
+    async def market(
+        self, query: str, online: bool, match_documents: bool = False,
+    ) -> tuple[list[MarketSource], str]:
         if online:
             sources, errors = await online_market(self.db, query)
             suffix = " · ".join(errors[:3])
             caption = "Порталы · до 12 карточек на площадку"
         else:
-            sources = await local_market(self.db, query)
+            sources = await local_market(self.db, query, match_documents=match_documents)
             suffix = ""
-            caption = "Локальный архив · до 500 источников"
+            way = "с текстом документов" if match_documents else "по карточкам и названиям файлов"
+            caption = f"Локальный архив {way} · до 500 источников"
         message = f"{caption} · найдено {len(sources)}"
         return sources, f"{message} · {suffix}" if suffix else message
+
+    async def open_market_file(self, reference: ArchiveReference) -> Path:
+        return await archived_market_file(self.db, reference)
 
     async def profile(self, data: ProfileData, key: int | None) -> None:
         async with self.db.write() as session:

@@ -99,7 +99,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await session.scalar(text("PRAGMA journal_mode")), "wal")
                 self.assertEqual(await session.scalar(text("PRAGMA foreign_keys")), 1)
                 self.assertEqual(
-                    await session.scalar(text("SELECT version_num FROM alembic_version")), "0004"
+                    await session.scalar(text("SELECT version_num FROM alembic_version")), "0005"
                 )
                 self.assertEqual(await repo.load_settings(session), settings)
                 payload = await session.scalar(text("SELECT payload FROM app_settings"))

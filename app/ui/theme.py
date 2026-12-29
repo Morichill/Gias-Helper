@@ -12,6 +12,7 @@ QListWidget#navigation::item:selected { background:#354a72; color:white; }
 QLabel#screenTitle { color:#16233d; font-size:27px; font-weight:700; }
 QLabel#meta, QLabel#muted { color:#4b5e78; }
 QLabel#panelTitle { color:#18284b; font-size:17px; font-weight:700; }
+QLabel#metricValue { color:#263e76; font-size:26px; font-weight:700; }
 QLabel#selectionTitle { color:#1b2b4a; font-size:19px; font-weight:650; }
 QLabel#number { color:#324b95; font-weight:650; }
 QLabel#deadline { background:#eef1fa; color:#263e76; padding:10px; border-radius:6px; }
@@ -28,6 +29,7 @@ QPushButton#primary:disabled { background:#536589; }
 QTableWidget, QTextBrowser, QListWidget, QPlainTextEdit {
     background:white; alternate-background-color:#f7f9fd; border:1px solid #dce3ef; border-radius:5px;
 }
+QTextBrowser#portfolioPreview { background:transparent; border:0; }
 QHeaderView::section {
     background:#edf1f8; color:#25395c; padding:9px 7px; border:0; border-bottom:1px solid #dce3ef; font-weight:650;
 }

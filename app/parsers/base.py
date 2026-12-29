@@ -17,6 +17,7 @@ from playwright.async_api import Error as BrowserError
 from pydantic import field_validator
 
 from app.core.config import MINSK, Settings, data_directory
+from app.core.text import norm as norm
 from app.database.schemas import DocumentData, LotData, TenderData
 from app.database.types import Portal
 
@@ -94,10 +95,6 @@ class ParsedTender(TenderData):
         if self.submission_deadline and self.submission_deadline <= datetime.now(MINSK):
             return False
         return active_status(self.portal_status)
-
-
-def norm(value: str) -> str:
-    return " ".join(value.casefold().replace("ё", "е").split())
 
 
 def active_status(value: str) -> bool:

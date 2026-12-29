@@ -11,12 +11,14 @@ from sqlalchemy import URL, Connection, event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import Settings, data_directory
+from app.core.text import norm
 
 from .models import AppSettings
 
 
 def configure_sqlite(dbapi: Any, record: Any) -> None:
     dbapi.isolation_level = None
+    dbapi.create_function("rb_normalize", 1, norm, deterministic=True)
     cursor = dbapi.cursor()
     try:
         cursor.execute("PRAGMA foreign_keys=ON")

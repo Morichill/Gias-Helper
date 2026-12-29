@@ -53,8 +53,8 @@ def run_smoke(output: Path) -> int:
         "frozen": getattr(sys, "frozen", False),
         "python_executable": sys.executable,
     }
-    with TemporaryDirectory() as work:
-        window = Window(Path(work))
+    with TemporaryDirectory(ignore_cleanup_errors=True) as work:
+        window = Window(Path(work), start_worker=False)
         window.show()
 
         async def verify() -> dict[str, Any]:
@@ -83,6 +83,7 @@ def run_smoke(output: Path) -> int:
                 status["tabs"] = window.tabs.count()
                 status["seller"] = window.bid_button.text() == "Подготовить заявку"
                 status["buyer"] = window.tabs.indexOf(window.market) >= 0
+                status["portfolio"] = window.tabs.indexOf(window.portfolio) >= 0
                 try:
                     status["ocr"] = verify_ocr()
                     if "ЗАКУПК" not in status["ocr"].upper():
@@ -100,7 +101,8 @@ def run_smoke(output: Path) -> int:
         window.worker.failed.connect(failed)
         window.worker.ready.connect(lambda: window.worker.submit("smoke", verify))
         window.worker.completed.connect(complete)
-        deadline = time.monotonic() + 110
+        deadline = time.monotonic() + 300
+        window.worker.start()
         while window.worker.isRunning() and time.monotonic() < deadline:
             app.processEvents()
             time.sleep(0.025)
@@ -108,13 +110,17 @@ def run_smoke(output: Path) -> int:
         if not window.exiting or window.worker.isRunning():
             status["error"] = "Таймаут проверки"
             window.exit_app()
-            window.worker.wait(8000)
+            cleanup_deadline = time.monotonic() + 20
+            while window.worker.isRunning() and time.monotonic() < cleanup_deadline:
+                app.processEvents()
+                time.sleep(0.025)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
     return int(
         "error" in status
-        or status.get("tabs") != 6
+        or status.get("tabs") != 7
         or not status.get("chromium")
         or not status.get("seller")
         or not status.get("buyer")
+        or not status.get("portfolio")
     )

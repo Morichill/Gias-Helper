@@ -1,14 +1,16 @@
 """Подбор источников и расчёт ориентира для покупателя."""
 
 from collections.abc import Callable
-from datetime import date
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 from pydantic import ValidationError
-from PySide6.QtCore import QIODevice, QSaveFile, Qt, QUrl, Signal
+from PySide6.QtCore import QItemSelectionModel, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -18,6 +20,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -26,7 +29,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core.market import KINDS, MarketSource, MarketStudy, document_label, normalized_unit
+from app.core.config import MINSK
+from app.core.market import (
+    KINDS,
+    MarketSource,
+    MarketStudy,
+    document_label,
+    filter_market_sources,
+    market_csv,
+    normalized_unit,
+    unique_market_sources,
+)
+
+from .files import atomic_write
+from .market_draft import DraftStore, MarketDraft
 
 
 def source_table() -> QTableWidget:
@@ -40,14 +56,18 @@ def source_table() -> QTableWidget:
         "Сумма",
         "Количество",
         "BYN / ед.",
+        "Участие в расчёте",
     )
     table = QTableWidget(0, len(headers))
     table.setHorizontalHeaderLabels(headers)
     table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
     table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.verticalHeader().hide()
+    table.verticalHeader().setDefaultSectionSize(35)
+    table.setAlternatingRowColors(True)
     table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-    for column, width in enumerate((154, 242, 240, 100, 54, 95, 106, 100, 105)):
+    for column, width in enumerate((150, 178, 162, 88, 48, 85, 88, 93, 88, 146)):
         table.setColumnWidth(column, width)
     return table
 
@@ -67,19 +87,35 @@ def populate(table: QTableWidget, sources: list[MarketSource]) -> None:
             if source.quantity is not None
             else "—",
             f"{source.unit_price:.2f}" if source.unit_price is not None else "—",
+            source.calculation_note,
         )
         for column, value in enumerate(values):
             item = QTableWidgetItem(value)
-            item.setToolTip(value)
+            item.setToolTip(source.date_description if column == 3 else value)
+            if 6 <= column <= 8:
+                item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             table.setItem(row, column, item)
 
 
 class MarketPage(QWidget):
-    search_requested = Signal(str, bool)
-    filters = ("Все источники", "Цены лотов", "Договоры по названию", "Все документы")
+    search_requested = Signal(str, bool, bool)
+    cancel_requested = Signal()
+    archive_requested = Signal(object)
+    filters = {
+        "all": "Все источники",
+        "prices": "Цены лотов",
+        "agreements": "Договоры и проекты",
+        "documents": "Все документы",
+        "protocols": "Протоколы",
+        "comparable": "Цены за единицу",
+    }
 
-    def __init__(self) -> None:
+    def __init__(self, draft_path: Path | None = None) -> None:
         super().__init__()
+        self.drafts = DraftStore(draft_path) if draft_path is not None else None
+        self.draft_enabled = False
+        self.draft_timer = QTimer(self, singleShot=True, interval=500)
+        self.draft_timer.timeout.connect(self.flush_draft)
         self.results: list[MarketSource] = []
         self.visible_results: list[MarketSource] = []
         self.sources: list[MarketSource] = []
@@ -92,12 +128,19 @@ class MarketPage(QWidget):
         searchbar.addWidget(self.query, 1)
         self.local = QPushButton("В архиве")
         self.online = QPushButton("На порталах")
+        self.cancel = QPushButton("Отменить")
+        self.cancel.setEnabled(False)
         searchbar.addWidget(self.local)
         searchbar.addWidget(self.online)
+        searchbar.addWidget(self.cancel)
         layout.addLayout(searchbar)
         self.query.returnPressed.connect(self.local.click)
         self.local.clicked.connect(lambda: self.search(False))
         self.online.clicked.connect(lambda: self.search(True))
+        self.cancel.clicked.connect(self.cancel_search)
+        self.content_search = QCheckBox("Искать в тексте архивных документов")
+        self.content_search.setToolTip("Использует распознанный текст из локального архива.")
+        layout.addWidget(self.content_search)
         self.status = QLabel(
             "Введите запрос или откройте исследование из карточки закупки.", wordWrap=True
         )
@@ -110,8 +153,22 @@ class MarketPage(QWidget):
         results_layout = QVBoxLayout(results_page)
         line = QHBoxLayout()
         self.filter = QComboBox()
-        self.filter.addItems(self.filters)
+        self.filter.setAccessibleName("Вид источника")
+        for value, name in self.filters.items():
+            self.filter.addItem(name, value)
         line.addWidget(self.filter)
+        self.period = QComboBox()
+        self.period.setAccessibleName("Период источников")
+        self.period.addItem("Все даты", 0)
+        for days in (90, 180, 365):
+            self.period.addItem(f"За {days} дней", days)
+        line.addWidget(self.period)
+        self.okrb = QLineEdit(placeholderText="Префикс ОКРБ")
+        self.okrb.setAccessibleName("Префикс кода ОКРБ")
+        self.okrb.setMaxLength(40)
+        self.okrb.setMaximumWidth(140)
+        self.okrb.setClearButtonEnabled(True)
+        line.addWidget(self.okrb)
         line.addStretch()
         self.control(
             line,
@@ -123,6 +180,20 @@ class MarketPage(QWidget):
         self.results_table = source_table()
         results_layout.addWidget(self.results_table)
         self.filter.currentIndexChanged.connect(self.render_results)
+        self.period.currentIndexChanged.connect(self.render_results)
+        self.okrb.textChanged.connect(self.render_results)
+        self.result_detail = QPlainTextEdit(readOnly=True)
+        self.result_detail.setFixedHeight(38)
+        self.result_detail.setAccessibleName("Фрагмент найденного документа")
+        self.result_detail.setTabChangesFocus(True)
+        details = QHBoxLayout()
+        details.addWidget(self.result_detail, 1)
+        self.open_result_archive = QPushButton("Открыть архивную копию")
+        self.open_result_archive.clicked.connect(lambda: self.open_archive(self.results_table, self.visible_results))
+        self.open_result_archive.setEnabled(False)
+        details.addWidget(self.open_result_archive)
+        results_layout.addLayout(details)
+        self.results_table.itemSelectionChanged.connect(self.result_selected)
         self.results_table.cellDoubleClicked.connect(
             lambda _row, _column: self.open_source(self.results_table, self.visible_results)
         )
@@ -142,24 +213,83 @@ class MarketPage(QWidget):
         study_layout.addLayout(line)
         for field in (self.amount, self.unit):
             field.textChanged.connect(self.render_estimates)
+        for field in (self.amount, self.unit, self.subject):
+            field.textChanged.connect(self.schedule_draft)
+        self.study_table = source_table()
         line = QHBoxLayout()
         self.control(line, "Добавить цену или документ", self.add_manual)
         self.control(
             line, "Открыть источник", lambda: self.open_source(self.study_table, self.sources)
         )
-        self.control(line, "Исключить", self.remove_selected)
+        self.open_study_archive = QPushButton("Архивная копия")
+        self.open_study_archive.clicked.connect(lambda: self.open_archive(self.study_table, self.sources))
+        self.open_study_archive.setEnabled(False)
+        line.addWidget(self.open_study_archive)
+        self.toggle = QPushButton("Исключить из расчёта")
+        self.toggle.clicked.connect(self.toggle_selected)
+        self.toggle.setEnabled(False)
+        line.addWidget(self.toggle)
+        self.control(line, "Удалить", self.remove_selected)
         line.addStretch()
-        self.control(line, "Открыть подборку", self.load_study)
-        self.control(line, "Сохранить", self.save_study)
-        self.control(line, "Отчёт TXT", self.export_study)
         study_layout.addLayout(line)
-        self.study_table = source_table()
+        self.study_table.itemSelectionChanged.connect(self.update_toggle)
         study_layout.addWidget(self.study_table, 1)
         self.estimates = QLabel(wordWrap=True)
         self.estimates.setTextFormat(Qt.TextFormat.PlainText)
         study_layout.addWidget(self.estimates)
+        self.draft_status = QLabel(wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        self.draft_status.setObjectName("muted")
+        self.draft_status.hide()
+        study_layout.addWidget(self.draft_status)
+        files = QHBoxLayout()
+        files.addStretch()
+        self.control(files, "Открыть подборку", self.load_study)
+        self.control(files, "Сохранить", self.save_study)
+        self.control(files, "Отчёт TXT", self.export_study)
+        self.control(files, "Таблица CSV", self.export_csv)
+        study_layout.addLayout(files)
         self.views.addTab(study_page, "Подборка и расчёт")
         self.render_estimates()
+
+    def restore_draft(self) -> None:
+        if self.drafts is None:
+            return
+        try:
+            draft = self.drafts.read()
+        except (OSError, ValidationError):
+            self.draft_notice("Не удалось прочитать локальный черновик. Подборку можно сохранить в JSON.")
+            return
+        if draft is not None:
+            self.sources = unique_market_sources(draft.sources)
+            self.subject.setText(draft.subject)
+            self.unit.setText(draft.unit)
+            self.amount.setText(draft.quantity)
+            self.update_study()
+            self.draft_notice("Восстановлен локальный черновик.")
+        self.draft_enabled = True
+
+    def draft_notice(self, message: str) -> None:
+        self.draft_status.setText(message)
+        self.draft_status.show()
+
+    def schedule_draft(self) -> None:
+        if self.draft_enabled:
+            self.draft_timer.start()
+
+    def flush_draft(self) -> None:
+        if not self.draft_enabled or self.drafts is None:
+            return
+        self.draft_timer.stop()
+        draft = MarketDraft(
+            subject=self.subject.text(), quantity=self.amount.text(),
+            unit=self.unit.text(), sources=tuple(self.sources),
+        )
+        try:
+            self.drafts.write(draft)
+        except OSError as exc:
+            self.draft_notice(f"{exc} Подборку можно сохранить в JSON.")
+        else:
+            self.draft_notice("Черновик сохранён автоматически.")
 
     def control(self, layout: QHBoxLayout, title: str, action: Callable[[], None]) -> None:
         button = QPushButton(title)
@@ -173,57 +303,115 @@ class MarketPage(QWidget):
             return
         self.local.setEnabled(False)
         self.online.setEnabled(False)
+        self.cancel.setEnabled(True)
         self.query.setEnabled(False)
+        self.content_search.setEnabled(False)
         self.views.setCurrentIndex(0)
         self.status.setText(f"Поиск {'на порталах' if online else 'в архиве'} · {query}")
-        self.search_requested.emit(query, online)
+        self.search_requested.emit(query, online, not online and self.content_search.isChecked())
+
+    def cancel_search(self) -> None:
+        self.cancel.setEnabled(False)
+        self.status.setText("Отменяем поиск…")
+        self.cancel_requested.emit()
 
     def show_results(self, sources: list[MarketSource], message: str) -> None:
         self.results = sources
         self.status.setText(message)
         self.local.setEnabled(True)
         self.online.setEnabled(True)
+        self.cancel.setEnabled(False)
         self.query.setEnabled(True)
+        self.content_search.setEnabled(True)
         self.render_results()
 
     def render_results(self) -> None:
-        choice = self.filter.currentIndex()
-        self.visible_results = [
-            source
-            for source in self.results
-            if choice == 0
-            or (choice == 1 and source.kind != "document")
-            or (
-                choice == 2
-                and source.kind == "document"
-                and document_label(source.title) != "Документ"
-                and document_label(source.title) != "Протокол"
-            )
-            or (choice == 3 and source.kind == "document")
-        ]
+        days = self.period.currentData()
+        since = datetime.now(MINSK).date() - timedelta(days=days - 1) if days else None
+        self.visible_results = filter_market_sources(
+            self.results, self.filter.currentData(), since, self.okrb.text(),
+        )
+        self.results_table.clearSelection()
         populate(self.results_table, self.visible_results)
+        self.result_selected()
+
+    def result_selected(self) -> None:
+        count = f"Показано {len(self.visible_results)} из {len(self.results)}"
+        source = self.current_source(self.results_table, self.visible_results)
+        detail = (source.excerpt or source.calculation_note) if source else ""
+        self.open_result_archive.setEnabled(bool(source and source.archive))
+        if source and source.excerpt:
+            self.result_detail.setFixedHeight(84)
+            self.result_detail.setPlainText(f"{count}\n{detail}")
+        else:
+            self.result_detail.setFixedHeight(38)
+            self.result_detail.setPlainText(f"{count} · {detail}" if detail else count)
 
     def selected(self, table: QTableWidget) -> list[int]:
         return sorted(index.row() for index in table.selectionModel().selectedRows())
 
+    def current_source(self, table: QTableWidget, sources: list[MarketSource]) -> MarketSource | None:
+        index = table.currentRow()
+        return sources[index] if table.selectionModel().hasSelection() and 0 <= index < len(sources) else None
+
     def open_source(self, table: QTableWidget, sources: list[MarketSource]) -> None:
-        if 0 <= table.currentRow() < len(sources) and (url := sources[table.currentRow()].url):
-            if not QDesktopServices.openUrl(QUrl(url)):
-                QMessageBox.warning(self, "Не удалось открыть источник", url)
+        source = self.current_source(table, sources)
+        if source and source.url and not QDesktopServices.openUrl(QUrl(source.url)):
+            QMessageBox.warning(self, "Не удалось открыть источник", source.url)
+
+    def open_archive(self, table: QTableWidget, sources: list[MarketSource]) -> None:
+        source = self.current_source(table, sources)
+        if source and source.archive:
+            self.archive_requested.emit(source.archive)
 
     def add_selected(self) -> None:
         indexes = self.selected(self.results_table)
-        if indexes:
-            self.sources = list(
-                dict.fromkeys([*self.sources, *(self.visible_results[i] for i in indexes)])
-            )
-            self.update_study()
+        if indexes and self.append_sources([self.visible_results[i] for i in indexes]):
             self.views.setCurrentIndex(1)
+
+    def append_sources(self, items: list[MarketSource]) -> bool:
+        combined = unique_market_sources([*self.sources, *items])
+        if len(combined) > 1000:
+            QMessageBox.warning(self, "Подборка", "В подборке может быть до 1000 источников.")
+            return False
+        self.sources = combined
+        self.update_study()
+        return True
 
     def remove_selected(self) -> None:
         excluded = set(self.selected(self.study_table))
         self.sources = [source for i, source in enumerate(self.sources) if i not in excluded]
         self.update_study()
+
+    def toggle_selected(self) -> None:
+        selected = [
+            index for index in self.selected(self.study_table) if self.sources[index].kind != "document"
+        ]
+        if not selected:
+            return
+        include = not any(self.sources[index].included for index in selected)
+        for index in selected:
+            self.sources[index] = self.sources[index].model_copy(update={"included": include})
+        self.update_study()
+        selection = self.study_table.selectionModel()
+        for index in selected:
+            selection.select(
+                self.study_table.model().index(index, 0),
+                QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows,
+            )
+
+    def update_toggle(self) -> None:
+        current = self.current_source(self.study_table, self.sources)
+        self.open_study_archive.setEnabled(bool(current and current.archive))
+        prices = [
+            self.sources[index] for index in self.selected(self.study_table)
+            if 0 <= index < len(self.sources) and self.sources[index].kind != "document"
+        ]
+        self.toggle.setEnabled(bool(prices))
+        self.toggle.setText(
+            "Вернуть в расчёт" if prices and not any(source.included for source in prices)
+            else "Исключить из расчёта"
+        )
 
     def add_manual(self) -> None:
         dialog = QDialog(self)
@@ -247,7 +435,7 @@ class MarketPage(QWidget):
             field = QLineEdit()
             form.addRow(label, field)
             fields[key] = field
-        fields["on_date"].setText(date.today().isoformat())
+        fields["on_date"].setText(datetime.now(MINSK).date().isoformat())
         fields["unit"].setText(self.unit.text())
 
         def save() -> None:
@@ -261,6 +449,7 @@ class MarketPage(QWidget):
                         **data,
                         "kind": source_kind,
                         "on_date": data["on_date"] or None,
+                        "date_basis": "record" if data["on_date"] else None,
                         "amount": data["amount"] or None,
                         "quantity": data["quantity"] or None,
                     }
@@ -276,9 +465,8 @@ class MarketPage(QWidget):
                     "Укажите название и источник. Для цены нужны дата, положительные сумма и количество, а также единица измерения.",
                 )
                 return
-            self.sources = list(dict.fromkeys([*self.sources, source]))
-            self.update_study()
-            dialog.accept()
+            if self.append_sources([source]):
+                dialog.accept()
 
         line = QHBoxLayout()
         self.control(line, "Добавить", save)
@@ -308,7 +496,12 @@ class MarketPage(QWidget):
             lines.append(
                 f"{kind}, {unit} · {count} цен · {low:,.2f}–{high:,.2f} BYN/ед. · медиана {middle:,.2f}{total}"
             )
-        return lines or ["Добавьте источники с ценой, количеством и единицей измерения."]
+        if not lines:
+            return ["Добавьте источники с ценой, количеством и единицей измерения."]
+        eligible = sum(source.calculation_note == "В расчёте" for source in unique_market_sources(study.sources))
+        if eligible < len(study.sources):
+            lines.append(f"Источники в расчёте: {eligible} из {len(study.sources)}.")
+        return lines
 
     def render_estimates(self) -> None:
         try:
@@ -317,8 +510,11 @@ class MarketPage(QWidget):
             self.estimates.setText("Проверьте количество и объём подборки.")
 
     def update_study(self) -> None:
+        self.study_table.clearSelection()
         populate(self.study_table, self.sources)
+        self.update_toggle()
         self.render_estimates()
+        self.schedule_draft()
 
     def load_study(self) -> None:
         filename, _ = QFileDialog.getOpenFileName(self, "Открыть подборку", "", "Подборка (*.json)")
@@ -333,19 +529,22 @@ class MarketPage(QWidget):
             self, "Открыть подборку", "Заменить текущую подборку данными из файла?"
         ) != QMessageBox.StandardButton.Yes:
             return
-        self.sources = list(study.sources)
+        self.sources = unique_market_sources(study.sources)
         self.subject.setText(study.subject)
         self.unit.setText(study.unit)
         self.amount.setText(f"{study.quantity:f}" if study.quantity is not None else "")
         self.update_study()
 
     def save_study(self) -> None:
-        self.write_study(False)
+        self.write_study("json")
 
     def export_study(self) -> None:
-        self.write_study(True)
+        self.write_study("txt")
 
-    def write_study(self, report: bool) -> None:
+    def export_csv(self) -> None:
+        self.write_study("csv")
+
+    def write_study(self, kind: Literal["json", "txt", "csv"]) -> None:
         try:
             study = self.study()
         except ValidationError:
@@ -354,13 +553,16 @@ class MarketPage(QWidget):
         filename, _ = QFileDialog.getSaveFileName(
             self,
             "Сохранить исследование",
-            "Конъюнктура.txt" if report else "Конъюнктура.json",
-            "Текст (*.txt)" if report else "Подборка (*.json)",
+            f"Конъюнктура.{kind}",
+            {"txt": "Текст (*.txt)", "json": "Подборка (*.json)", "csv": "Таблица (*.csv)"}[kind],
         )
         if not filename:
             return
-        content = study.model_dump_json(indent=2)
-        if report:
+        if kind == "json":
+            content = study.model_dump_json(indent=2)
+        elif kind == "csv":
+            content = market_csv(study)
+        else:
             lines = [
                 study.subject,
                 "",
@@ -373,18 +575,21 @@ class MarketPage(QWidget):
                     [
                         f"{KINDS[source.kind]} · {source.title}",
                         f"{source.origin} · {source.on_date or 'дата не указана'} · лот {source.lot or '—'} · ОКРБ {source.okrb or '—'}",
+                        source.date_description,
                         f"Сумма {source.amount if source.amount is not None else '—'} {source.currency} · Количество {source.quantity if source.quantity is not None else '—'} {source.unit}",
                         f"Условия · {source.terms or 'не указаны'}",
+                        source.calculation_note,
+                        source.excerpt,
                         source.url,
                         "",
                     ]
                 )
             content = "\n".join(lines)
-        file = QSaveFile(filename)
-        payload = content.encode("utf-8-sig" if report else "utf-8")
-        if (
-            not file.open(QIODevice.OpenModeFlag.WriteOnly)
-            or file.write(payload) != len(payload)
-            or not file.commit()
-        ):
-            QMessageBox.warning(self, "Не удалось сохранить", file.errorString())
+        path = Path(filename)
+        if path.suffix.casefold() != f".{kind}":
+            path = Path(filename + f".{kind}")
+        payload = content.encode("utf-8" if kind == "json" else "utf-8-sig")
+        try:
+            atomic_write(path, payload)
+        except OSError as exc:
+            QMessageBox.warning(self, "Не удалось сохранить", str(exc))

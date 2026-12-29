@@ -1,16 +1,18 @@
 """Главное окно, навигация и системный трей."""
 
 import logging
+import sys
 from html import escape
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QLocale, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QLocale, QSignalBlocker, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
     QColor,
     QDesktopServices,
+    QFont,
     QKeySequence,
     QPalette,
     QResizeEvent,
@@ -18,6 +20,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -46,8 +49,10 @@ from PySide6.QtWidgets import (
 from app.analyzer.models import Report
 from app.analyzer.rules import LABELS
 from app.core.bid import CHECKS, DECISIONS, BidPlan
-from app.core.config import MINSK, Settings
+from app.core.config import MINSK, Settings, data_directory
+from app.core.portfolio import PORTFOLIO_STATES, PRIORITIES, FollowUp, PortfolioEntry
 from app.database.models import SearchProfile, Tender
+from app.database.repository import FeedFilters
 from app.database.types import Portal, Workflow
 
 from .backend import PAGE_SIZE, Backend, UiLog
@@ -55,19 +60,17 @@ from .bid import BidDialog
 from .calendar import CalendarTab
 from .forms import ProfileDialog, SettingsForm
 from .market import MarketPage
+from .portfolio import FollowUpDialog, PortfolioPage
+from .revisions import RevisionsDialog
 from .theme import STYLE
 
-WORKFLOWS = {
-    Workflow.NEW: "Новый",
-    Workflow.IN_PROGRESS: "В работе",
-    Workflow.SUBMITTED: "Подано",
-    Workflow.ARCHIVED: "Архив",
-}
+WORKFLOWS = PORTFOLIO_STATES
 PORTALS = {Portal.GIAS: "ГИАС", Portal.GOSZAKUPKI: "Госзакупки"}
 
 SECTIONS = (
     "Закупки", "Анализ лотов", "Календарь", "Поисковые профили", "Настройки и журнал",
     "Исследование рынка",
+    "Портфель закупок",
 )
 
 
@@ -131,7 +134,7 @@ def display_report(row: Tender, report: Report | None) -> str:
 
 
 class Window(QMainWindow):
-    def __init__(self, directory: Path | None = None) -> None:
+    def __init__(self, directory: Path | None = None, *, start_worker: bool = True) -> None:
         super().__init__()
         self.setWindowTitle("RB Tender Monitor")
         self.setMinimumSize(960, 640)
@@ -141,10 +144,13 @@ class Window(QMainWindow):
         self.profiles: list[SearchProfile] = []
         self.page = 0
         self.generation = 0
+        self.portfolio_generation = 0
+        self.revision_request = 0
         self.selected: int | None = None
         self.row: Tender | None = None
         self.report: Report | None = None
         self.bid_dialog: BidDialog | None = None
+        self.tracking_dialog: FollowUpDialog | None = None
         self.alert_id: int | None = None
         self.running = False
         self.exiting = False
@@ -197,7 +203,8 @@ class Window(QMainWindow):
         self.tabs.setEnabled(False)
         self.run_button.setEnabled(False)
         self.scan_action.setEnabled(False)
-        self.worker.start()
+        if start_worker:
+            self.worker.start()
 
     def build(self) -> None:
         root = QWidget()
@@ -257,12 +264,24 @@ class Window(QMainWindow):
         self.tabs.addTab(self.calendar, "Календарь сроков")
         self.build_profiles()
         self.build_settings()
-        self.market = MarketPage()
+        self.market = MarketPage(data_directory(self.worker.directory) / "market-draft.json")
         self.market.setEnabled(False)
         self.market.search_requested.connect(
-            lambda query, online: self.worker.submit("market", self.worker.market, query, online)
+            lambda query, online, content: self.worker.submit(
+                "market", self.worker.market, query, online, content,
+            )
         )
+        self.market.cancel_requested.connect(self.worker.cancel_market)
+        self.market.archive_requested.connect(lambda reference: self.worker.submit(
+            "market-file", self.worker.open_market_file, reference,
+        ))
         self.tabs.addTab(self.market, "Исследование рынка")
+        self.portfolio = PortfolioPage()
+        self.portfolio.opened.connect(self.open_detail)
+        self.portfolio.edited.connect(self.edit_tracking)
+        self.portfolio.removed.connect(self.remove_tracking)
+        self.portfolio.revisions_requested.connect(self.request_revisions)
+        self.tabs.addTab(self.portfolio, "Портфель закупок")
         self.navigation.setCurrentRow(0)
         self.find_action = QAction("Поиск по ленте", self)
         self.find_action.setShortcut(QKeySequence.StandardKey.Find)
@@ -286,6 +305,7 @@ class Window(QMainWindow):
         filters = QHBoxLayout()
         self.search = QLineEdit(placeholderText="Номер, предмет, заказчик или УНП")
         self.search.setClearButtonEnabled(True)
+        self.search.setMaxLength(300)
         self.search.setAccessibleName("Поиск закупок")
         self.portal = QComboBox()
         self.portal.addItem("Все порталы")
@@ -304,6 +324,30 @@ class Window(QMainWindow):
         filters.addWidget(self.portal)
         filters.addWidget(self.status)
         layout.addLayout(filters)
+        order = QHBoxLayout()
+        self.feed_period = QComboBox()
+        self.feed_period.setAccessibleName("Срок подачи предложений")
+        for value, name in (
+            ("all", "Все сроки"), ("future", "Срок не истёк"),
+            ("week", "Подать в течение 7 дней"), ("unknown", "Без срока подачи"),
+        ):
+            self.feed_period.addItem(name, value)
+        self.feed_order = QComboBox()
+        self.feed_order.setAccessibleName("Порядок закупок")
+        for value, name in (
+            ("new", "Сначала новые"), ("deadline", "По сроку подачи"),
+            ("score", "По оценке продавцу"), ("budget", "По бюджету BYN"),
+        ):
+            self.feed_order.addItem(name, value)
+        self.feed_tracked = QCheckBox("Только из портфеля")
+        for combo in (self.feed_period, self.feed_order):
+            combo.currentIndexChanged.connect(lambda: self.refresh_feed(True))
+            order.addWidget(combo)
+        self.feed_tracked.toggled.connect(lambda: self.refresh_feed(True))
+        order.addWidget(self.feed_tracked)
+        order.addStretch(1)
+        order.addWidget(button("Сбросить", self.reset_feed_filters))
+        layout.addLayout(order)
         self.feed_table = table(
             ["Номер", "Предмет закупки", "Портал", "Заказчик", "Подать до", "Балл", "Статус"], 1
         )
@@ -342,9 +386,13 @@ class Window(QMainWindow):
         foot.addWidget(self.folder_button)
         foot.addWidget(self.zip_button)
         self.analysis_button = button("Анализ", self.show_analysis)
-        for action in (self.workflow, self.folder_button, self.zip_button, self.analysis_button):
+        self.track_button = button("В портфель", lambda: self.edit_tracking(self.row))
+        for action in (
+            self.workflow, self.folder_button, self.zip_button, self.analysis_button, self.track_button,
+        ):
             action.setEnabled(False)
         foot.addWidget(self.analysis_button)
+        foot.addWidget(self.track_button)
         foot.addStretch()
         self.back = button("←", lambda: self.turn_page(-1))
         self.forward = button("→", lambda: self.turn_page(1))
@@ -367,6 +415,7 @@ class Window(QMainWindow):
         self.preview_buyer = label("", "muted", wrap=True)
         self.preview_deadline = label("", "deadline", wrap=True)
         self.preview_stats = label("", "muted", wrap=True)
+        self.preview_tracking = label("", "number", wrap=True)
         self.preview_advice = label("", wrap=True)
         for field in (
             self.preview_number,
@@ -374,6 +423,7 @@ class Window(QMainWindow):
             self.preview_buyer,
             self.preview_deadline,
             self.preview_stats,
+            self.preview_tracking,
             self.preview_advice,
         ):
             layout.addWidget(field)
@@ -397,6 +447,15 @@ class Window(QMainWindow):
         self.market_button.setEnabled(False)
         line.addWidget(self.market_button)
         layout.addLayout(line)
+        follow_up = QHBoxLayout()
+        follow_up.addStretch()
+        self.analysis_track = button("В портфель", lambda: self.edit_tracking(self.row))
+        self.analysis_track.setEnabled(False)
+        self.history_button = button("Редакции", lambda: self.request_revisions(self.row.id) if self.row else None)
+        self.history_button.setEnabled(False)
+        follow_up.addWidget(self.analysis_track)
+        follow_up.addWidget(self.history_button)
+        layout.addLayout(follow_up)
         self.details = QTextBrowser(openExternalLinks=True)
         self.evidence = QTextBrowser()
         self.evidence_filter = QComboBox()
@@ -456,6 +515,7 @@ class Window(QMainWindow):
         self.tabs.addTab(widget, "Настройки и логи")
 
     def ready(self) -> None:
+        self.market.restore_draft()
         self.market.setEnabled(True)
         self.loaded = True
         self.tabs.setEnabled(True)
@@ -467,6 +527,8 @@ class Window(QMainWindow):
     def refresh(self) -> None:
         self.worker.submit("snapshot", self.worker.snapshot)
         self.refresh_feed()
+        self.portfolio_generation += 1
+        self.worker.submit(f"portfolio:{self.portfolio_generation}", self.worker.portfolio)
 
     def refresh_feed(self, reset: bool = False) -> None:
         if not self.loaded:
@@ -474,14 +536,29 @@ class Window(QMainWindow):
         if reset:
             self.page = 0
         self.generation += 1
+        portal, status = self.portal.currentData(), self.status.currentData()
         self.worker.submit(
             f"feed:{self.generation}",
             self.worker.feed,
-            self.search.text(),
-            self.portal.currentData(),
-            self.status.currentData(),
+            FeedFilters(
+                search=self.search.text(), portal=Portal(portal) if portal else None,
+                status=Workflow(status) if status else None, period=self.feed_period.currentData(),
+                order=self.feed_order.currentData(), tracked=self.feed_tracked.isChecked(),
+            ),
             self.page,
         )
+
+    def reset_feed_filters(self) -> None:
+        controls = (self.search, self.portal, self.status, self.feed_period, self.feed_order, self.feed_tracked)
+        blockers = [QSignalBlocker(widget) for widget in controls]
+        self.search.clear()
+        for combo in (self.portal, self.status, self.feed_period, self.feed_order):
+            combo.setCurrentIndex(0)
+        self.feed_tracked.setChecked(False)
+        for blocker in blockers:
+            blocker.unblock()
+        self.debounce.stop()
+        self.refresh_feed(True)
 
     def turn_page(self, step: int) -> None:
         self.page = max(0, self.page + step)
@@ -521,7 +598,8 @@ class Window(QMainWindow):
         self.feed_empty.setVisible(not rows)
         self.feed_empty.setText(
             "Совпадений нет. Измените запрос или сбросьте фильтры."
-            if self.search.text().strip() or self.portal.currentData() or self.status.currentData()
+            if (self.search.text().strip() or self.portal.currentData() or self.status.currentData()
+                or self.feed_period.currentIndex() or self.feed_tracked.isChecked())
             else "Лента пуста. Добавьте поисковый профиль и нажмите «Проверить порталы»."
         )
         self.feed_caption.setText(
@@ -540,6 +618,8 @@ class Window(QMainWindow):
                 self.recheck.setEnabled(False)
                 self.bid_button.setEnabled(False)
                 self.market_button.setEnabled(False)
+                self.analysis_track.setEnabled(False)
+                self.history_button.setEnabled(False)
         else:
             self.update_feed_actions()
             if self.row and any(
@@ -556,7 +636,9 @@ class Window(QMainWindow):
             self.select(item.data(Qt.ItemDataRole.UserRole))
 
     def disable_feed_actions(self) -> None:
-        for control in (self.workflow, self.folder_button, self.zip_button, self.analysis_button):
+        for control in (
+            self.workflow, self.folder_button, self.zip_button, self.analysis_button, self.track_button,
+        ):
             control.setEnabled(False)
 
     def update_feed_actions(self) -> None:
@@ -567,6 +649,8 @@ class Window(QMainWindow):
             return
         self.workflow.setEnabled(True)
         self.analysis_button.setEnabled(True)
+        self.track_button.setEnabled(True)
+        self.track_button.setText("В портфеле" if row.follow_up is not None else "В портфель")
         self.folder_button.setEnabled(bool(row.folder_path))
         self.zip_button.setEnabled(bool(row.zip_path))
 
@@ -585,6 +669,13 @@ class Window(QMainWindow):
         )
         score = f"{row.score}/100" if row and row.score is not None else "нет оценки"
         self.preview_stats.setText(f"{WORKFLOWS[row.workflow]} · {score}" if row else "")
+        self.preview_tracking.clear()
+        if row and row.follow_up is not None:
+            tracking = FollowUp.model_validate(row.follow_up)
+            lines = [f"В портфеле · {PRIORITIES[tracking.priority]} приоритет"]
+            if tracking.seen_revision < row.revision:
+                lines.append(f"Новая редакция № {row.revision}")
+            self.preview_tracking.setText("\n".join(lines))
         if report:
             advice = report.recommendation
             self.preview_advice.setText(
@@ -602,6 +693,8 @@ class Window(QMainWindow):
         self.recheck.setEnabled(False)
         self.bid_button.setEnabled(False)
         self.market_button.setEnabled(False)
+        self.analysis_track.setEnabled(False)
+        self.history_button.setEnabled(False)
         self.bid_button.setText("Подготовить заявку")
         self.disable_feed_actions()
         self.update_preview(None)
@@ -613,6 +706,28 @@ class Window(QMainWindow):
     def open_detail(self, key: int) -> None:
         self.select(key)
         self.show_analysis()
+
+    def edit_tracking(self, row: Tender | None) -> None:
+        if row is None or self.tracking_dialog is not None:
+            return
+        dialog = FollowUpDialog(row, self)
+        self.tracking_dialog = dialog
+        dialog.review_requested.connect(self.request_revisions)
+        dialog.save_requested.connect(lambda value: self.worker.submit(
+            "tracking", self.worker.save_tracking, row.id, dialog.previous, value,
+        ))
+        try:
+            dialog.exec()
+        finally:
+            self.tracking_dialog = None
+            dialog.deleteLater()
+
+    def remove_tracking(self, entry: PortfolioEntry) -> None:
+        self.worker.submit("untrack", self.worker.save_tracking, entry.tender.id, entry.tracking, None)
+
+    def request_revisions(self, key: int) -> None:
+        self.revision_request += 1
+        self.worker.submit(f"revisions:{self.revision_request}", self.worker.revision_history, key)
 
     def show_analysis(self) -> None:
         self.tabs.setCurrentIndex(1)
@@ -639,6 +754,9 @@ class Window(QMainWindow):
         self.row, self.report = row, report
         self.bid_button.setEnabled(True)
         self.market_button.setEnabled(True)
+        self.analysis_track.setEnabled(True)
+        self.analysis_track.setText("В портфеле" if row.follow_up is not None else "В портфель")
+        self.history_button.setEnabled(True)
         self.update_bid_caption()
         self.analysis_label.setText(f"№ {row.external_id} · {PORTALS[row.portal]}")
         self.details.setHtml(display_report(row, report))
@@ -755,7 +873,27 @@ class Window(QMainWindow):
 
     def complete(self, name: str, data: Any) -> None:
         if name == "market":
-            self.market.show_results(*data)
+            results, message = data
+            self.market.show_results(self.market.results if results is None else results, message)
+        elif name == "market-file":
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(data))):
+                QMessageBox.warning(self, "Не удалось открыть файл", str(data))
+        elif name == f"portfolio:{self.portfolio_generation}":
+            self.portfolio.populate(data)
+        elif name == f"revisions:{self.revision_request}" and not self.exiting:
+            row, revisions = data
+            revision_dialog = RevisionsDialog(row, revisions, self.tracking_dialog or self)
+            revision_dialog.exec()
+            revision_dialog.deleteLater()
+        elif name in ("tracking", "untrack"):
+            if name == "tracking" and self.tracking_dialog:
+                self.tracking_dialog.accept()
+            self.refresh()
+            if self.selected == data:
+                self.worker.submit(f"detail:{data}", self.worker.detail, data)
+            self.statusBar().showMessage(
+                "Карточка сохранена в портфель" if name == "tracking" else "Закупка убрана из портфеля"
+            )
         elif name == "snapshot":
             settings, self.profiles, events, logs, next_run = data
             if self.settings is None or self.settings != settings:
@@ -821,6 +959,11 @@ class Window(QMainWindow):
             self.bid_dialog.set_pending(False)
             if self.selected == self.bid_dialog.tender.id:
                 self.worker.submit(f"detail:{self.selected}", self.worker.detail, self.selected)
+        if name == "tracking" and self.tracking_dialog:
+            self.tracking_dialog.restore(message)
+            return
+        if name == "untrack":
+            self.refresh()
         if name.startswith("analysis") and self.row:
             self.recheck.setEnabled(self.row.processed_revision == self.row.revision)
         if name == "startup":
@@ -886,6 +1029,8 @@ class Window(QMainWindow):
     def exit_app(self) -> None:
         if self.exiting:
             return
+        if self.market.draft_timer.isActive():
+            self.market.flush_draft()
         self.exiting = True
         self.tabs.setEnabled(False)
         self.run_button.setEnabled(False)
@@ -910,6 +1055,7 @@ def configure_app(app: QApplication) -> None:
     app.setQuitOnLastWindowClosed(False)
     QLocale.setDefault(QLocale("ru_BY"))
     app.setStyle("Fusion")
+    app.setFont(QFont("Segoe UI" if sys.platform == "win32" else "DejaVu Sans", 10))
     palette = QPalette()
     for role, color in {
         QPalette.ColorRole.Window: "#f4f6fb",

@@ -8,10 +8,13 @@ import re
 import shutil
 import zipfile
 from pathlib import Path
+from typing import Any, cast
 
 
-def load_json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+def load_json(path: Path) -> dict[str, Any]:
+    result = json.loads(path.read_text(encoding="utf-8-sig"))
+    require(isinstance(result, dict), f"{path.name} must contain a JSON object")
+    return cast(dict[str, Any], result)
 
 
 def require(condition: object, message: str) -> None:
@@ -19,19 +22,17 @@ def require(condition: object, message: str) -> None:
         raise ValueError(message)
 
 
-def require_passed(report: dict, fields: tuple[str, ...], platform: str) -> None:
+def require_passed(report: dict[str, Any], fields: tuple[str, ...], platform: str) -> None:
     for field in fields:
         require(report.get(field) == "passed", f"{platform} did not pass {field}")
 
 
-def verify_runtime(report: dict, platform: str) -> str:
-    for field in ("frozen", "seller", "buyer"):
+def verify_runtime(report: dict[str, Any], platform: str) -> str:
+    for field in ("frozen", "seller", "buyer", "portfolio"):
         require(report.get(field) is True, f"{platform} did not verify {field}")
     chromium = report.get("chromium")
-    require(
-        isinstance(chromium, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", chromium),
-        f"{platform} did not report Chromium version",
-    )
+    if not isinstance(chromium, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", chromium):
+        raise ValueError(f"{platform} did not report Chromium version")
     require("ЗАКУПК" in report.get("ocr", "").upper(), f"{platform} did not verify OCR")
     return chromium
 

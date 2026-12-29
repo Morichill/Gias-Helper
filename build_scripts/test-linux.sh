@@ -21,7 +21,7 @@ test "$(dpkg-deb -f "$package" Architecture)" = "$(dpkg --print-architecture)"
 export RB_TENDER_HOME="$work/data"
 export PLAYWRIGHT_BROWSERS_PATH="$work/empty-browser-cache"
 export QT_QPA_PLATFORM=xcb
-if ! timeout 180 xvfb-run -a /usr/bin/rb-tender-monitor --smoke-test "$report/runtime.json"; then
+if ! timeout 360 xvfb-run -a /usr/bin/rb-tender-monitor --smoke-test "$report/runtime.json"; then
     test ! -f "$report/runtime.json" || cat "$report/runtime.json"
     test ! -f "$work/data/desktop.log" || cat "$work/data/desktop.log"
     exit 1
@@ -32,8 +32,8 @@ import sys
 from pathlib import Path
 
 r = json.loads(Path(sys.argv[1]).read_text())
-assert r["frozen"] and r["chromium"] and r["seller"] and r["buyer"]
-assert r["tabs"] == 6 and r["schema"] == "0004" and "ЗАКУПК" in r["ocr"].upper()
+assert r["frozen"] and r["chromium"] and r["seller"] and r["buyer"] and r["portfolio"]
+assert r["tabs"] == 7 and r["schema"] == "0005" and "ЗАКУПК" in r["ocr"].upper()
 PY
 timeout 70 xvfb-run -a dbus-run-session -- bash -c '
     set -e

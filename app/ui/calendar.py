@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core.calendar_events import DEADLINES, Deadline, export_ics
+from app.core.calendar_events import FOLLOW_UP, Deadline, export_ics
 from app.core.config import MINSK
 
 
@@ -87,8 +87,11 @@ class CalendarTab(QWidget):
             local = e.time.astimezone(MINSK)
             if (local.date() != selected) if self.scope.currentIndex() == 0 else (local <= now):
                 continue
-            when = local.strftime("%d.%m %H:%M" if self.scope.currentIndex() else "%H:%M")
-            item = QListWidgetItem(f"{when}  ·  {DEADLINES[e.kind]}\n№ {e.number}  {e.title}")
+            if e.kind == FOLLOW_UP:
+                when = local.strftime("%d.%m") if self.scope.currentIndex() else "На весь день"
+            else:
+                when = local.strftime("%d.%m %H:%M" if self.scope.currentIndex() else "%H:%M")
+            item = QListWidgetItem(f"{when}  ·  {e.caption}\n№ {e.number}  {e.title}")
             item.setData(Qt.ItemDataRole.UserRole, e.tender_id)
             item.setForeground(QColor(e.color(now)))
             self.list.addItem(item)

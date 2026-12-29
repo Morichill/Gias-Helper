@@ -69,8 +69,8 @@ try {
         throw "Автономная проверка не прошла. $smokeFile"
     }
     $result = Get-Content -LiteralPath $smokeFile -Raw -Encoding UTF8 | ConvertFrom-Json
-    if (-not $result.frozen -or $result.tabs -ne 6 -or $result.schema -ne '0004' -or
-        -not $result.chromium -or -not $result.seller -or -not $result.buyer) {
+    if (-not $result.frozen -or $result.tabs -ne 7 -or $result.schema -ne '0005' -or
+        -not $result.chromium -or -not $result.seller -or -not $result.buyer -or -not $result.portfolio) {
         throw 'Не подтверждены все компоненты приложения.'
     }
 

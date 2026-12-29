@@ -4,16 +4,19 @@ import hashlib
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any, Literal
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import ColumnElement, delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.bid import BidPlan
 from app.core.config import Settings
+from app.core.portfolio import FollowUp, PortfolioEntry
+from app.core.text import norm
 
 from .models import (
     AppSettings,
@@ -29,6 +32,52 @@ from .models import (
 from .schemas import ProfileData, TenderData
 from .types import DownloadState, LogLevel, Portal, Workflow, utc_now
 
+FeedPeriod = Literal["all", "future", "week", "unknown"]
+FeedOrder = Literal["new", "deadline", "score", "budget"]
+
+
+@dataclass(frozen=True)
+class FeedFilters:
+    search: str = ""
+    portal: Portal | None = None
+    status: Workflow | None = None
+    period: FeedPeriod = "all"
+    order: FeedOrder = "new"
+    tracked: bool = False
+
+
+async def browse_feed(
+    session: AsyncSession, filters: FeedFilters, now: datetime, offset: int, limit: int,
+) -> list[Tender]:
+    query = select(Tender)
+    if filters.portal:
+        query = query.where(Tender.portal == filters.portal)
+    if filters.status:
+        query = query.where(Tender.workflow == filters.status)
+    if filters.tracked:
+        query = query.where(Tender.follow_up.is_not(None))
+    if filters.period in ("future", "week"):
+        query = query.where(Tender.submission_deadline >= now)
+    if filters.period == "week":
+        query = query.where(Tender.submission_deadline <= now + timedelta(days=7))
+    if filters.period == "unknown":
+        query = query.where(Tender.submission_deadline.is_(None))
+    terms = norm(filters.search).split()
+    if terms:
+        fields = (
+            Tender.title + " " + Tender.external_id + " " + Tender.buyer_name
+            + " " + func.coalesce(Tender.buyer_unp, "")
+        )
+        query = query.where(*(func.instr(func.rb_normalize(fields), term) > 0 for term in terms))
+    ordering: dict[str, ColumnElement[Any]] = {
+        "deadline": Tender.submission_deadline.asc().nulls_last(),
+        "score": Tender.score.desc().nulls_last(),
+        "budget": Tender.budget_byn.desc().nulls_last(),
+    }
+    if filters.order != "new":
+        query = query.order_by(ordering[filters.order])
+    return list(await session.scalars(query.order_by(Tender.id.desc()).offset(offset).limit(limit)))
+
 
 async def save_bid_plan(
     session: AsyncSession, key: int, expected: BidPlan | None, plan: BidPlan
@@ -42,6 +91,28 @@ async def save_bid_plan(
     if current != expected:
         raise ValueError("Подготовка изменена в другом окне. Откройте актуальную карточку.")
     row.bid_plan = plan.model_dump(mode="json")
+
+
+async def list_portfolio(session: AsyncSession) -> list[PortfolioEntry]:
+    rows = await session.scalars(select(Tender).where(Tender.follow_up.is_not(None)))
+    return [
+        PortfolioEntry(row, FollowUp.model_validate(row.follow_up))
+        for row in rows
+    ]
+
+
+async def save_follow_up(
+    session: AsyncSession, key: int, expected: FollowUp | None, tracking: FollowUp | None
+) -> None:
+    row = await session.get(Tender, key)
+    if row is None:
+        raise ValueError("Закупка удалена.")
+    current = FollowUp.model_validate(row.follow_up) if row.follow_up is not None else None
+    if current != expected:
+        raise ValueError("Карточка уже изменена. Откройте её заново.")
+    if tracking is not None and tracking.seen_revision > row.revision:
+        raise ValueError("Не удалось подтвердить редакцию закупки.")
+    row.follow_up = tracking.model_dump(mode="json") if tracking else None
 
 
 async def load_settings(session: AsyncSession) -> Settings:
