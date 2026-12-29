@@ -1,0 +1,112 @@
+"""Проверка установленного приложения без порталов, сети и пользовательской базы."""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from playwright.async_api import async_playwright
+from PySide6.QtWidgets import QApplication
+
+from app.analyzer.ocr import recognize
+from app.ui.window import Window, configure_app
+
+
+def verify_ocr() -> str:
+    # Формируем страницу с текстом штатными средствами Qt. Проверка не требует сканов.
+    from tempfile import TemporaryDirectory
+
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QFont, QPainter, QPdfWriter
+
+    with TemporaryDirectory() as work:
+        path = Path(work) / "sample.pdf"
+        writer = QPdfWriter(str(path))
+        writer.setResolution(96)
+        painter = QPainter(writer)
+        painter.setFont(QFont("Arial", 32))
+        painter.drawText(QRectF(15, 35, 650, 160), "ПРОВЕРКА ЗАКУПКИ")
+        painter.end()
+        del writer
+        return recognize(path.read_bytes(), 0)
+
+
+async def browser() -> str:
+    async with async_playwright() as driver:
+        chromium = await driver.chromium.launch(headless=True)
+        try:
+            page = await chromium.new_page()
+            await page.set_content("<main>RB Tender Monitor</main>")
+            assert await page.locator("main").text_content() == "RB Tender Monitor"
+            return chromium.version
+        finally:
+            await chromium.close()
+
+
+def run_smoke(output: Path) -> int:
+    app = QApplication([])
+    configure_app(app)
+    status: dict[str, Any] = {
+        "frozen": getattr(sys, "frozen", False),
+        "python_executable": sys.executable,
+    }
+    with TemporaryDirectory() as work:
+        window = Window(Path(work))
+        window.show()
+
+        async def verify() -> dict[str, Any]:
+            from asyncio import to_thread
+            from subprocess import CREATE_NO_WINDOW, run
+
+            from sqlalchemy import text
+
+            async with window.worker.db.read() as session:
+                version = await session.scalar(text("select version_num from alembic_version"))
+            browser_version = await browser()
+            if "RB_BUNDLED_7ZIP" in os.environ:
+                await to_thread(
+                    run,
+                    [os.environ["RB_BUNDLED_7ZIP"], "i"],
+                    check=True,
+                    capture_output=True,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            return {"schema": version, "chromium": browser_version}
+
+        def complete(name: str, result: object) -> None:
+            if name == "smoke":
+                assert isinstance(result, dict)
+                status.update(result)
+                status["tabs"] = window.tabs.count()
+                try:
+                    status["ocr"] = verify_ocr()
+                    if "ЗАКУПК" not in status["ocr"].upper():
+                        raise ValueError("Русский OCR не распознал тестовую строку")
+                except Exception as exc:
+                    status["error"] = str(exc)
+                window.exit_app()
+
+        def failed(name: str, message: str) -> None:
+            if name in ("smoke", "startup"):
+                status["error"] = message
+                window.exit_app()
+
+        window.worker.failed.disconnect(window.failure)
+        window.worker.failed.connect(failed)
+        window.worker.ready.connect(lambda: window.worker.submit("smoke", verify))
+        window.worker.completed.connect(complete)
+        deadline = time.monotonic() + 110
+        while window.worker.isRunning() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.025)
+        app.processEvents()
+        if not window.exiting or window.worker.isRunning():
+            status["error"] = "Таймаут проверки"
+            window.exit_app()
+            window.worker.wait(8000)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
+    return int("error" in status or status.get("tabs") != 5 or not status.get("chromium"))

@@ -1,0 +1,35 @@
+# Этап 1. Конфигурация, SQLite и миграции
+SQLAlchemy[asyncio]>=2.0.36,<2.1
+aiosqlite>=0.20,<1
+alembic>=1.14,<2
+pydantic>=2.10,<3
+tzdata>=2024.2
+
+# Этап 2. Порталы
+playwright>=1.49,<2
+httpx>=0.28,<1
+beautifulsoup4>=4.12,<5
+lxml>=5.3,<7
+
+# Этап 3. Документы
+python-docx>=1.2,<2
+pypdf>=5.1,<7
+openpyxl>=3.1,<4
+defusedxml>=0.7,<1
+rarfile>=4.2,<5
+pypdfium2>=4.30,<6
+winrt-Windows.Foundation>=3.2,<4 ; sys_platform == "win32"
+winrt-Windows.Foundation.Collections>=3.2,<4 ; sys_platform == "win32"
+winrt-Windows.Globalization>=3.2,<4 ; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging>=3.2,<4 ; sys_platform == "win32"
+winrt-Windows.Media.Ocr>=3.2,<4 ; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=3.2,<4 ; sys_platform == "win32"
+
+# Этап 4. Интерфейс, расписание и календарь
+PySide6-Essentials>=6.8,<7
+APScheduler>=3.11,<4
+icalendar>=6.1,<8
+keyring>=25,<26
+
+# Этап 5. Сборка для Windows
+PyInstaller>=6.11,<7

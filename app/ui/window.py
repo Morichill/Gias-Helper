@@ -1,0 +1,850 @@
+"""Главное окно, навигация и системный трей."""
+
+import logging
+from html import escape
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QEvent, QLocale, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QColor,
+    QDesktopServices,
+    QKeySequence,
+    QPalette,
+    QResizeEvent,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QStyle,
+    QSystemTrayIcon,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.analyzer.models import Report
+from app.analyzer.rules import LABELS
+from app.core.config import MINSK, Settings
+from app.database.models import SearchProfile, Tender
+from app.database.types import Portal, Workflow
+
+from .backend import PAGE_SIZE, Backend, UiLog
+from .calendar import CalendarTab
+from .forms import ProfileDialog, SettingsForm
+from .theme import STYLE
+
+WORKFLOWS = {
+    Workflow.NEW: "Новый",
+    Workflow.IN_PROGRESS: "В работе",
+    Workflow.SUBMITTED: "Подано",
+    Workflow.ARCHIVED: "Архив",
+}
+PORTALS = {Portal.GIAS: "ГИАС", Portal.GOSZAKUPKI: "Госзакупки"}
+
+SECTIONS = ("Закупки", "Анализ лотов", "Календарь", "Поисковые профили", "Настройки и журнал")
+
+
+def label(text: str, role: str = "", *, wrap: bool = False) -> QLabel:
+    widget = QLabel(text)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setObjectName(role)
+    widget.setWordWrap(wrap)
+    return widget
+
+
+def button(label: str, slot: Any, primary: bool = False) -> QPushButton:
+    widget = QPushButton(label)
+    if primary:
+        widget.setObjectName("primary")
+    widget.clicked.connect(slot)
+    return widget
+
+
+def table(headers: list[str], stretch: int) -> QTableWidget:
+    widget = QTableWidget(0, len(headers))
+    widget.setHorizontalHeaderLabels(headers)
+    widget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    widget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    widget.setAlternatingRowColors(True)
+    widget.verticalHeader().hide()
+    widget.verticalHeader().setDefaultSectionSize(34)
+    header = widget.horizontalHeader()
+    header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    header.setSectionResizeMode(stretch, QHeaderView.ResizeMode.Stretch)
+    return widget
+
+
+def display_report(row: Tender, report: Report | None) -> str:
+    h = escape
+    text = f"<h2>{h(row.title)}</h2><p>№ {h(row.external_id)} · {h(row.buyer_name)}</p>"
+    text += (
+        f'<p><a href="{h(row.url)}">Карточка на портале</a></p>'
+        if row.url.startswith("https://")
+        else ""
+    )
+    if not report:
+        return (
+            text + "<p>Анализ пока отсутствует. После архивации нажмите «Пересчитать анализ».</p>"
+        )
+    text += (
+        f"<h3>{report.score} / 100 · Рекомендация продавцу</h3><p>{h(report.recommendation)}</p>"
+    )
+    text += "<ul>" + "".join(f"<li>{h(x)}</li>" for x in report.actions) + "</ul>"
+    text += "".join(f'<p style="color:#805600">{h(x)}</p>' for x in report.warnings)
+    text += "<h3>Лоты</h3><table cellpadding='5'><tr><th>Лот</th><th>Позиция</th><th>ОКРБ</th><th>Количество</th></tr>"
+    for item in report.positions:
+        if not item.component:
+            qty = format(item.quantity.normalize(), "f") if item.quantity is not None else "—"
+            text += f"<tr><td>{h(item.lot)}</td><td>{h(item.name)}</td><td>{h(item.okrb)}</td><td>{qty} {h(item.unit)}</td></tr>"
+    text += "</table>"
+    if report.ai_note:
+        text += "<h3>Пояснение ИИ</h3>" + h(report.ai_note).replace("\n", "<br>")
+    return text
+
+
+class Window(QMainWindow):
+    def __init__(self, directory: Path | None = None) -> None:
+        super().__init__()
+        self.setWindowTitle("RB Tender Monitor")
+        self.resize(1440, 850)
+        self.setMinimumSize(960, 640)
+        self.settings: Settings | None = None
+        self.profiles: list[SearchProfile] = []
+        self.page = 0
+        self.generation = 0
+        self.selected: int | None = None
+        self.row: Tender | None = None
+        self.report: Report | None = None
+        self.alert_id: int | None = None
+        self.running = False
+        self.exiting = False
+        self.loaded = False
+        self.history_loaded = False
+        self.tray = QSystemTrayIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon), self
+        )
+        self.setWindowIcon(self.tray.icon())
+        self.tray.setToolTip("RB Tender Monitor")
+        menu = QMenu(self)
+        self.open_action = QAction("Открыть", self)
+        self.open_action.triggered.connect(self.restore)
+        self.scan_action = QAction("Запустить поиск сейчас", self)
+        self.scan_action.triggered.connect(self.scan)
+        exit_action = QAction("Выйти", self)
+        exit_action.triggered.connect(self.exit_app)
+        for action in (self.open_action, self.scan_action, exit_action):
+            menu.addAction(action)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(
+            lambda reason: (
+                self.restore()
+                if reason
+                in (
+                    QSystemTrayIcon.ActivationReason.Trigger,
+                    QSystemTrayIcon.ActivationReason.DoubleClick,
+                )
+                else None
+            )
+        )
+        self.tray.messageClicked.connect(self.open_alert)
+        if self.tray.isSystemTrayAvailable():
+            self.tray.show()
+        self.worker = Backend(directory, self.tray.isVisible() and self.tray.supportsMessages())
+        self.worker.ready.connect(self.ready)
+        self.worker.completed.connect(self.complete)
+        self.worker.failed.connect(self.failure)
+        self.worker.cycle.connect(self.cycle_changed)
+        self.worker.alert.connect(self.notify)
+        self.worker.finished.connect(self.finished)
+        self.worker.log.connect(self.append_log)
+        self.handler = UiLog(self.worker.log.emit)
+        self.handler.setFormatter(
+            logging.Formatter("%(asctime)s · %(levelname)s · %(message)s", "%H:%M:%S")
+        )
+        logging.getLogger().addHandler(self.handler)
+        logging.getLogger().setLevel(logging.INFO)
+        self.build()
+        self.tabs.setEnabled(False)
+        self.run_button.setEnabled(False)
+        self.scan_action.setEnabled(False)
+        self.worker.start()
+
+    def build(self) -> None:
+        root = QWidget()
+        root.setObjectName("surface")
+        self.setCentralWidget(root)
+        shell = QHBoxLayout(root)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+        sidebar = QWidget()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(190)
+        nav = QVBoxLayout(sidebar)
+        nav.setContentsMargins(14, 23, 14, 14)
+        nav.setSpacing(4)
+        nav.addWidget(label("RB Tender Monitor", "brand"))
+        nav.addWidget(label("Мониторинг закупок", "brandCaption"))
+        nav.addSpacing(20)
+        self.navigation = QListWidget()
+        self.navigation.setObjectName("navigation")
+        self.navigation.setAccessibleName("Разделы приложения")
+        self.navigation.addItems(SECTIONS)
+        for index in range(self.navigation.count()):
+            self.navigation.item(index).setSizeHint(QSize(150, 39))
+        nav.addWidget(self.navigation, 1)
+        shell.addWidget(sidebar)
+        body = QWidget()
+        shell.addWidget(body, 1)
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(22, 17, 22, 12)
+        layout.setSpacing(11)
+        top = QHBoxLayout()
+        heading = QVBoxLayout()
+        heading.setSpacing(3)
+        self.screen_title = label(SECTIONS[0], "screenTitle")
+        heading.addWidget(self.screen_title)
+        self.meta = label("Открываем локальную базу…", "meta")
+        heading.addWidget(self.meta)
+        top.addLayout(heading, 1)
+        self.run_button = button("Проверить порталы", self.scan, True)
+        top.addWidget(self.run_button)
+        layout.addLayout(top)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(3)
+        self.progress.hide()
+        layout.addWidget(self.progress)
+        self.tabs = QTabWidget()
+        self.tabs.tabBar().hide()
+        self.navigation.currentRowChanged.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(self.switch_section)
+        layout.addWidget(self.tabs, 1)
+        self.build_feed()
+        self.build_analysis()
+        self.calendar = CalendarTab()
+        self.calendar.opened.connect(self.open_detail)
+        self.tabs.addTab(self.calendar, "Календарь сроков")
+        self.build_profiles()
+        self.build_settings()
+        self.navigation.setCurrentRow(0)
+        self.find_action = QAction("Поиск по ленте", self)
+        self.find_action.setShortcut(QKeySequence.StandardKey.Find)
+        self.find_action.triggered.connect(self.focus_search)
+        self.addAction(self.find_action)
+        self.statusBar().showMessage("Инициализация")
+
+    def switch_section(self, index: int) -> None:
+        if index >= 0:
+            self.navigation.setCurrentRow(index)
+            self.screen_title.setText(SECTIONS[index])
+
+    def focus_search(self) -> None:
+        self.tabs.setCurrentIndex(0)
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def build_feed(self) -> None:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        filters = QHBoxLayout()
+        self.search = QLineEdit(placeholderText="Номер, предмет, заказчик или УНП")
+        self.search.setClearButtonEnabled(True)
+        self.search.setAccessibleName("Поиск закупок")
+        self.portal = QComboBox()
+        self.portal.addItem("Все порталы")
+        for portal, name in PORTALS.items():
+            self.portal.addItem(name, portal.value)
+        self.status = QComboBox()
+        self.status.addItem("Все рабочие статусы")
+        for key, name in WORKFLOWS.items():
+            self.status.addItem(name, key.value)
+        self.debounce = QTimer(self, singleShot=True, interval=280)
+        self.debounce.timeout.connect(lambda: self.refresh_feed(True))
+        self.search.textChanged.connect(lambda: self.debounce.start())
+        for combo in (self.portal, self.status):
+            combo.currentIndexChanged.connect(lambda: self.refresh_feed(True))
+        filters.addWidget(self.search, 1)
+        filters.addWidget(self.portal)
+        filters.addWidget(self.status)
+        layout.addLayout(filters)
+        self.feed_table = table(
+            ["Номер", "Предмет закупки", "Портал", "Заказчик", "Подать до", "Балл", "Статус"], 1
+        )
+        self.feed_table.horizontalHeader().setSectionResizeMode(
+            3, QHeaderView.ResizeMode.Interactive
+        )
+        self.feed_table.setColumnWidth(3, 145)
+        self.feed_table.itemSelectionChanged.connect(self.feed_selection)
+        self.feed_table.cellDoubleClicked.connect(lambda row, col: self.show_analysis())
+        work = QHBoxLayout()
+        work.setSpacing(12)
+        listing = QVBoxLayout()
+        listing.setSpacing(6)
+        self.feed_caption = label("Лента закупок", "muted")
+        listing.addWidget(self.feed_caption)
+        listing.addWidget(self.feed_table, 1)
+        self.feed_empty = label(
+            "Закупок пока нет. Создайте профиль и запустите проверку.", "muted", wrap=True
+        )
+        self.feed_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.feed_empty.hide()
+        listing.addWidget(self.feed_empty, 1)
+        work.addLayout(listing, 1)
+        self.preview = self.build_preview()
+        work.addWidget(self.preview)
+        layout.addLayout(work, 1)
+        foot = QHBoxLayout()
+        self.workflow = QComboBox()
+        self.workflow.addItem("Изменить статус…")
+        for key, name in WORKFLOWS.items():
+            self.workflow.addItem(name, key.value)
+        self.workflow.activated.connect(self.change_workflow)
+        self.folder_button = button("Открыть папку", lambda: self.open_file("folder_path"))
+        self.zip_button = button("Открыть ZIP", lambda: self.open_file("zip_path"))
+        foot.addWidget(self.workflow)
+        foot.addWidget(self.folder_button)
+        foot.addWidget(self.zip_button)
+        self.analysis_button = button("Анализ", self.show_analysis)
+        for action in (self.workflow, self.folder_button, self.zip_button, self.analysis_button):
+            action.setEnabled(False)
+        foot.addWidget(self.analysis_button)
+        foot.addStretch()
+        self.back = button("←", lambda: self.turn_page(-1))
+        self.forward = button("→", lambda: self.turn_page(1))
+        self.page_label = QLabel()
+        for w in (self.back, self.page_label, self.forward):
+            foot.addWidget(w)
+        layout.addLayout(foot)
+        self.tabs.addTab(widget, "Дашборд и лента")
+
+    def build_preview(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        card.setFixedWidth(268)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 15, 14, 14)
+        layout.setSpacing(12)
+        layout.addWidget(label("Карточка закупки", "panelTitle"))
+        self.preview_number = label("Выберите строку в ленте", "number", wrap=True)
+        self.preview_title = label("", "selectionTitle", wrap=True)
+        self.preview_buyer = label("", "muted", wrap=True)
+        self.preview_deadline = label("", "deadline", wrap=True)
+        self.preview_stats = label("", "muted", wrap=True)
+        self.preview_advice = label("", wrap=True)
+        for field in (
+            self.preview_number,
+            self.preview_title,
+            self.preview_buyer,
+            self.preview_deadline,
+            self.preview_stats,
+            self.preview_advice,
+        ):
+            layout.addWidget(field)
+        self.preview_deadline.hide()
+        layout.addStretch()
+        return card
+
+    def build_analysis(self) -> None:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        line = QHBoxLayout()
+        self.analysis_label = QLabel("Выберите закупку в ленте или календаре")
+        line.addWidget(self.analysis_label, 1)
+        self.recheck = button("Пересчитать анализ", self.reanalyze)
+        self.recheck.setEnabled(False)
+        line.addWidget(self.recheck)
+        layout.addLayout(line)
+        self.details = QTextBrowser(openExternalLinks=True)
+        self.evidence = QTextBrowser()
+        self.evidence_filter = QComboBox()
+        self.evidence_filter.addItem("Все требования")
+        for key, label in LABELS.items():
+            self.evidence_filter.addItem(label, key)
+        self.evidence_filter.currentIndexChanged.connect(self.render_evidence)
+        self.lot_filter = QComboBox()
+        self.lot_filter.currentIndexChanged.connect(self.render_evidence)
+        splitter = QSplitter()
+        splitter.addWidget(self.details)
+        right = QWidget()
+        side = QVBoxLayout(right)
+        side.setContentsMargins(8, 0, 0, 0)
+        line = QHBoxLayout()
+        line.addWidget(self.evidence_filter, 1)
+        line.addWidget(self.lot_filter)
+        side.addLayout(line)
+        side.addWidget(self.evidence, 1)
+        splitter.addWidget(right)
+        splitter.setSizes([620, 580])
+        layout.addWidget(splitter, 1)
+        self.tabs.addTab(widget, "Анализ лота и требования")
+
+    def build_profiles(self) -> None:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        line = QHBoxLayout()
+        line.addWidget(button("Новый профиль", lambda: self.edit_profile(False), True))
+        line.addWidget(button("Изменить", lambda: self.edit_profile(True)))
+        line.addWidget(button("Удалить", self.delete_profile))
+        line.addStretch()
+        layout.addLayout(line)
+        self.profile_table = table(
+            ["Профиль", "Включён", "Порталы", "Ключевые слова", "Покупатели"], 3
+        )
+        self.profile_table.cellDoubleClicked.connect(lambda row, col: self.edit_profile(True))
+        layout.addWidget(self.profile_table)
+        self.tabs.addTab(widget, "Поисковые профили")
+
+    def build_settings(self) -> None:
+        widget = QWidget()
+        layout = QHBoxLayout(widget)
+        self.form = SettingsForm()
+        self.form.save.clicked.connect(self.save_settings)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(self.form)
+        layout.addWidget(scroll, 4)
+        side = QVBoxLayout()
+        side.addWidget(QLabel("Журнал мониторинга"))
+        self.logs = QPlainTextEdit(readOnly=True)
+        self.logs.document().setMaximumBlockCount(1200)
+        side.addWidget(self.logs, 1)
+        layout.addLayout(side, 5)
+        self.tabs.addTab(widget, "Настройки и логи")
+
+    def ready(self) -> None:
+        self.loaded = True
+        self.tabs.setEnabled(True)
+        self.run_button.setEnabled(True)
+        self.scan_action.setEnabled(True)
+        self.statusBar().showMessage("Готово")
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.worker.submit("snapshot", self.worker.snapshot)
+        self.refresh_feed()
+
+    def refresh_feed(self, reset: bool = False) -> None:
+        if not self.loaded:
+            return
+        if reset:
+            self.page = 0
+        self.generation += 1
+        self.worker.submit(
+            f"feed:{self.generation}",
+            self.worker.feed,
+            self.search.text(),
+            self.portal.currentData(),
+            self.status.currentData(),
+            self.page,
+        )
+
+    def turn_page(self, step: int) -> None:
+        self.page = max(0, self.page + step)
+        self.refresh_feed()
+
+    def show_feed(self, rows: list[Tender]) -> None:
+        current = self.selected
+        visible_ids = {row.id for row in rows[:PAGE_SIZE]}
+        self.feed_table.blockSignals(True)
+        self.feed_table.clearContents()
+        self.feed_table.setRowCount(min(PAGE_SIZE, len(rows)))
+        for i, row in enumerate(rows[:PAGE_SIZE]):
+            date = (
+                row.submission_deadline.astimezone(MINSK).strftime("%d.%m.%Y %H:%M")
+                if row.submission_deadline
+                else "—"
+            )
+            for j, value in enumerate(
+                (
+                    row.external_id,
+                    row.title,
+                    PORTALS[row.portal],
+                    row.buyer_name,
+                    date,
+                    str(row.score) if row.score else "—",
+                    WORKFLOWS[row.workflow],
+                )
+            ):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                item.setData(Qt.ItemDataRole.UserRole, row.id)
+                self.feed_table.setItem(i, j, item)
+            if row.id == current:
+                self.feed_table.selectRow(i)
+        self.feed_table.blockSignals(False)
+        self.feed_table.setVisible(bool(rows))
+        self.feed_empty.setVisible(not rows)
+        self.feed_empty.setText(
+            "Совпадений нет. Измените запрос или сбросьте фильтры."
+            if self.search.text().strip() or self.portal.currentData() or self.status.currentData()
+            else "Лента пуста. Добавьте поисковый профиль и нажмите «Проверить порталы»."
+        )
+        self.feed_caption.setText(
+            f"На странице: {min(PAGE_SIZE, len(rows))}" if rows else "Лента закупок"
+        )
+        if current not in visible_ids:
+            self.disable_feed_actions()
+            if self.tabs.currentIndex() == 0:
+                self.selected = None
+                self.row = None
+                self.report = None
+                self.update_preview(None)
+                self.analysis_label.setText("Выберите закупку в ленте или календаре")
+                self.details.clear()
+                self.evidence.clear()
+                self.recheck.setEnabled(False)
+        else:
+            self.update_feed_actions()
+        self.back.setEnabled(self.page > 0)
+        self.forward.setEnabled(len(rows) > PAGE_SIZE)
+        self.page_label.setText(f"Страница {self.page + 1}")
+
+    def feed_selection(self) -> None:
+        if item := self.feed_table.item(self.feed_table.currentRow(), 0):
+            self.select(item.data(Qt.ItemDataRole.UserRole))
+
+    def disable_feed_actions(self) -> None:
+        for control in (self.workflow, self.folder_button, self.zip_button, self.analysis_button):
+            control.setEnabled(False)
+
+    def update_feed_actions(self) -> None:
+        item = self.feed_table.item(self.feed_table.currentRow(), 0)
+        row = self.row
+        if not item or not row or item.data(Qt.ItemDataRole.UserRole) != row.id:
+            self.disable_feed_actions()
+            return
+        self.workflow.setEnabled(True)
+        self.analysis_button.setEnabled(True)
+        self.folder_button.setEnabled(bool(row.folder_path))
+        self.zip_button.setEnabled(bool(row.zip_path))
+
+    def update_preview(self, row: Tender | None, report: Report | None = None) -> None:
+        self.preview_number.setText(
+            f"{PORTALS[row.portal]} · № {row.external_id}" if row else "Выберите строку в ленте"
+        )
+        self.preview_title.setText(row.title if row else "")
+        self.preview_buyer.setText(row.buyer_name if row else "")
+        date = row.submission_deadline if row else None
+        self.preview_deadline.setVisible(bool(row))
+        self.preview_deadline.setText(
+            f"Подать до {date.astimezone(MINSK):%d.%m.%Y %H:%M} (Минск)"
+            if date
+            else "Срок не опубликован"
+        )
+        score = f"{row.score}/100" if row and row.score is not None else "нет оценки"
+        self.preview_stats.setText(f"{WORKFLOWS[row.workflow]} · {score}" if row else "")
+        if report:
+            advice = report.recommendation
+            self.preview_advice.setText(
+                advice if len(advice) <= 235 else advice[:235].rsplit(" ", 1)[0] + "…"
+            )
+            self.preview_advice.setToolTip(advice)
+        else:
+            self.preview_advice.setText("")
+            self.preview_advice.setToolTip("")
+
+    def select(self, key: int) -> None:
+        self.selected = key
+        self.row = None
+        self.report = None
+        self.recheck.setEnabled(False)
+        self.disable_feed_actions()
+        self.update_preview(None)
+        self.preview_number.setText("Открываем карточку…")
+        self.details.clear()
+        self.evidence.clear()
+        self.worker.submit(f"detail:{key}", self.worker.detail, key)
+
+    def open_detail(self, key: int) -> None:
+        self.select(key)
+        self.show_analysis()
+
+    def show_analysis(self) -> None:
+        self.tabs.setCurrentIndex(1)
+
+    def render_evidence(self) -> None:
+        if not self.report:
+            self.evidence.clear()
+            return
+        kind = self.evidence_filter.currentData()
+        lot = self.lot_filter.currentData()
+        parts = []
+        for f in self.report.findings:
+            if (kind and kind != f.kind) or (lot and f.lots and lot not in f.lots):
+                continue
+            excerpt = escape(f.quote).replace(
+                escape(f.trigger), f'<span style="background:#ffe5a7">{escape(f.trigger)}</span>', 1
+            )
+            parts.append(
+                f"<b>{escape(LABELS[f.kind])} · {escape(f.value or f.scope)}</b><p>{excerpt}</p><small>{escape(f.source)} · {escape(f.location)}{' · OCR' if f.ocr else ''}</small><hr>"
+            )
+        self.evidence.setHtml("".join(parts) or "Совпадений для выбранного фильтра нет.")
+
+    def show_detail(self, row: Tender, report: Report | None) -> None:
+        self.row, self.report = row, report
+        self.analysis_label.setText(f"№ {row.external_id} · {PORTALS[row.portal]}")
+        self.details.setHtml(display_report(row, report))
+        self.recheck.setEnabled(row.processed_revision == row.revision)
+        self.update_feed_actions()
+        self.update_preview(row, report)
+        self.lot_filter.blockSignals(True)
+        self.lot_filter.clear()
+        self.lot_filter.addItem("Все лоты")
+        lots = sorted(
+            {p.lot_number for p in row.lots}
+            | ({p.lot for p in report.positions if p.lot} if report else set()),
+            key=lambda x: (int(x) if x.isdecimal() else 0, x),
+        )
+        for lot in lots:
+            self.lot_filter.addItem("Лот " + lot, lot)
+        self.lot_filter.blockSignals(False)
+        self.render_evidence()
+
+    def reanalyze(self) -> None:
+        if self.selected is not None:
+            self.recheck.setEnabled(False)
+            self.statusBar().showMessage("Выполняется повторный анализ")
+            self.worker.submit(f"analysis:{self.selected}", self.worker.analyze, self.selected)
+
+    def change_workflow(self, index: int) -> None:
+        if index and self.selected is not None:
+            self.worker.submit(
+                "workflow",
+                self.worker.workflow,
+                self.selected,
+                Workflow(self.workflow.itemData(index)),
+            )
+        self.workflow.setCurrentIndex(0)
+
+    def open_file(self, field: str) -> None:
+        if self.row and (location := getattr(self.row, field)):
+            if not Path(location).exists() or not QDesktopServices.openUrl(
+                QUrl.fromLocalFile(location)
+            ):
+                QMessageBox.warning(self, "Не удалось открыть", location)
+
+    def edit_profile(self, existing: bool) -> None:
+        i = self.profile_table.currentRow()
+        if existing and i < 0:
+            return
+        row = self.profiles[i] if existing else None
+        dialog = ProfileDialog(self, row)
+        if dialog.exec() and dialog.result_data:
+            self.worker.submit(
+                "profile", self.worker.profile, dialog.result_data, row.id if row else None
+            )
+
+    def delete_profile(self) -> None:
+        index = self.profile_table.currentRow()
+        if index < 0:
+            return
+        row = self.profiles[index]
+        if (
+            QMessageBox.question(self, "Удаление профиля", f"Удалить профиль «{row.name}»?")
+            == QMessageBox.StandardButton.Yes
+        ):
+            self.worker.submit("profile", self.worker.remove_profile, row.id)
+
+    def save_settings(self) -> None:
+        try:
+            settings, secret = self.form.values()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Проверьте настройки", str(exc))
+            return
+        self.form.save.setEnabled(False)
+        self.worker.submit("settings", self.worker.settings, settings, secret)
+
+    def complete(self, name: str, data: Any) -> None:
+        if name == "snapshot":
+            settings, self.profiles, events, logs, next_run = data
+            if self.settings is None or self.settings != settings:
+                self.form.populate(settings)
+            self.settings = settings
+            self.meta.setText(f"Следующая проверка · {next_run}")
+            self.calendar.populate(events)
+            self.profile_table.setRowCount(len(self.profiles))
+            for i, p in enumerate(self.profiles):
+                for j, value in enumerate(
+                    (
+                        p.name,
+                        "Да" if p.enabled else "Нет",
+                        ", ".join(PORTALS[Portal(v)] for v in p.portals),
+                        ", ".join(p.keywords),
+                        str(len(p.buyers)),
+                    )
+                ):
+                    self.profile_table.setItem(i, j, QTableWidgetItem(value))
+            if not self.history_loaded:
+                self.history_loaded = True
+                lines = [
+                    f"{entry.created_at.astimezone(MINSK):%d.%m %H:%M} · {entry.level.value} · {entry.message}"
+                    for entry in reversed(logs)
+                ]
+                current = self.logs.toPlainText()
+                self.logs.clear()
+                self.append_log("\n".join(filter(None, (*lines, current))))
+        elif name == f"feed:{self.generation}":
+            self.show_feed(data)
+        elif name in (f"detail:{self.selected}", f"analysis:{self.selected}"):
+            self.show_detail(*data)
+            if name.startswith("analysis"):
+                self.refresh_feed()
+                self.statusBar().showMessage("Анализ обновлён")
+        elif name in ("profile", "workflow", "settings"):
+            if name == "settings":
+                self.form.save.setEnabled(True)
+                self.form.key.clear()
+                self.form.remove_key.setChecked(False)
+            self.refresh()
+            if name == "workflow" and self.selected is not None:
+                self.worker.submit(f"detail:{self.selected}", self.worker.detail, self.selected)
+            self.statusBar().showMessage("Изменения сохранены")
+
+    def append_log(self, text: str) -> None:
+        self.logs.appendPlainText(text)
+
+    def failure(self, name: str, message: str) -> None:
+        self.append_log(f"Ошибка · {message}")
+        self.statusBar().showMessage(message)
+        if name == "settings":
+            self.form.save.setEnabled(True)
+        if name.startswith("analysis") and self.row:
+            self.recheck.setEnabled(self.row.processed_revision == self.row.revision)
+        if name == "startup":
+            self.meta.setText("Не удалось открыть рабочую базу")
+        if self.isVisible():
+            QMessageBox.warning(self, "Ошибка", message)
+
+    def scan(self) -> None:
+        if self.loaded and not self.running and not self.exiting:
+            self.worker.submit("check", self.worker.check)
+
+    def cycle_changed(self, running: bool, message: str) -> None:
+        self.running = running
+        self.progress.setVisible(running)
+        self.run_button.setText("Проверяем порталы…" if running else "Проверить порталы")
+        self.run_button.setEnabled(not running and not self.exiting)
+        self.scan_action.setEnabled(not running and not self.exiting)
+        self.statusBar().showMessage(message)
+        self.tray.setToolTip(message)
+        if not running and not self.exiting:
+            self.refresh()
+            if self.selected is not None:
+                self.worker.submit(f"detail:{self.selected}", self.worker.detail, self.selected)
+
+    def notify(self, key: int, number: str, title: str) -> None:
+        self.alert_id = key
+        self.tray.showMessage(
+            f"Новая закупка № {number}", title, QSystemTrayIcon.MessageIcon.Information, 10000
+        )
+
+    def open_alert(self) -> None:
+        self.restore()
+        if self.alert_id is not None:
+            self.open_detail(self.alert_id)
+
+    def restore(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def can_hide(self) -> bool:
+        return bool(self.settings and self.settings.minimize_to_tray and self.tray.isVisible())
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and self.isMinimized() and self.can_hide():
+            QTimer.singleShot(0, self.hide)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "preview"):
+            wide = self.width() >= 1290
+            self.preview.setVisible(wide)
+            self.feed_table.setColumnHidden(3, self.width() < 1110)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        event.ignore()
+        if self.can_hide() and not self.exiting:
+            self.hide()
+        else:
+            self.exit_app()
+
+    def exit_app(self) -> None:
+        if self.exiting:
+            return
+        self.exiting = True
+        self.tabs.setEnabled(False)
+        self.run_button.setEnabled(False)
+        self.scan_action.setEnabled(False)
+        self.statusBar().showMessage("Завершаем текущие операции")
+        if self.worker.isRunning() and self.loaded:
+            self.worker.shutdown()
+        elif self.worker.isRunning():
+            self.worker.ready.connect(self.worker.shutdown)
+        else:
+            self.finished()
+
+    def finished(self) -> None:
+        if self.exiting:
+            logging.getLogger().removeHandler(self.handler)
+            self.tray.hide()
+            QApplication.quit()
+
+
+def configure_app(app: QApplication) -> None:
+    app.setApplicationName("RB Tender Monitor")
+    app.setQuitOnLastWindowClosed(False)
+    QLocale.setDefault(QLocale("ru_BY"))
+    app.setStyle("Fusion")
+    palette = QPalette()
+    for role, color in {
+        QPalette.ColorRole.Window: "#f4f6fb",
+        QPalette.ColorRole.WindowText: "#1e304e",
+        QPalette.ColorRole.Base: "#ffffff",
+        QPalette.ColorRole.AlternateBase: "#edf5f8",
+        QPalette.ColorRole.Text: "#152e43",
+        QPalette.ColorRole.Button: "#e3edf2",
+        QPalette.ColorRole.ButtonText: "#152e43",
+        QPalette.ColorRole.Highlight: "#e2eafe",
+        QPalette.ColorRole.HighlightedText: "#20356b",
+        QPalette.ColorRole.PlaceholderText: "#596f7d",
+        QPalette.ColorRole.Link: "#00685d",
+    }.items():
+        palette.setColor(role, QColor(color))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#64748b"))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#64748b"))
+    app.setPalette(palette)
+    app.setStyleSheet(STYLE)
+
+
+def launch(directory: Path | None = None) -> int:
+    app = QApplication([])
+    configure_app(app)
+    window = Window(directory)
+    window.show()
+    return app.exec()

@@ -1,0 +1,19 @@
+[tool.mypy]
+python_version = "3.11"
+strict = true
+exclude = ["^\\.venv/"]
+
+[[tool.mypy.overrides]]
+module = ["pypdfium2", "rarfile", "apscheduler.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["app.core.credentials"]
+disable_error_code = ["no-untyped-call", "no-any-return"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "ASYNC"]
