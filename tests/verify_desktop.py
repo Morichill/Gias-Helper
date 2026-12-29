@@ -232,6 +232,17 @@ def exercise(app: QApplication, window: Window, output: Path, live: bool) -> Non
     wait(app, window.market.local.isEnabled)
     assert any(source.kind == "document" for source in window.market.results)
     assert any(source.kind == "budget" for source in window.market.results)
+    wide_market = window.size()
+    window.resize(980, wide_market.height())
+    app.processEvents()
+    price_visible = next(
+        col for col in range(window.market.results_table.columnCount())
+        if (header := window.market.results_table.horizontalHeaderItem(col)) is not None
+        and header.text() == "BYN / ед."
+    )
+    table = window.market.results_table
+    assert table.columnViewportPosition(price_visible) + table.columnWidth(price_visible) <= table.viewport().width()
+    window.resize(wide_market)
     window.market.filter.setCurrentIndex(1)
     window.market.results_table.selectAll()
     window.market.add_selected()

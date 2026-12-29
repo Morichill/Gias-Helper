@@ -49,13 +49,13 @@ def source_table() -> QTableWidget:
     headers = (
         "Вид",
         "Название",
+        "Сумма",
+        "BYN / ед.",
+        "Количество",
         "Источник",
         "Дата",
         "Лот",
         "ОКРБ",
-        "Сумма",
-        "Количество",
-        "BYN / ед.",
         "Участие в расчёте",
     )
     table = QTableWidget(0, len(headers))
@@ -67,7 +67,7 @@ def source_table() -> QTableWidget:
     table.verticalHeader().setDefaultSectionSize(35)
     table.setAlternatingRowColors(True)
     table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-    for column, width in enumerate((150, 178, 162, 88, 48, 85, 88, 93, 88, 146)):
+    for column, width in enumerate((150, 178, 104, 92, 96, 162, 88, 48, 85, 146)):
         table.setColumnWidth(column, width)
     return table
 
@@ -78,21 +78,21 @@ def populate(table: QTableWidget, sources: list[MarketSource]) -> None:
         values = (
             document_label(source.title) if source.kind == "document" else KINDS[source.kind],
             source.title,
+            f"{source.amount:.2f} {source.currency}" if source.amount is not None else "—",
+            f"{source.unit_price:.2f}" if source.unit_price is not None else "—",
+            f"{source.quantity.normalize():f} {source.unit}"
+            if source.quantity is not None
+            else "—",
             source.origin,
             str(source.on_date or ""),
             source.lot,
             source.okrb,
-            f"{source.amount:.2f} {source.currency}" if source.amount is not None else "—",
-            f"{source.quantity.normalize():f} {source.unit}"
-            if source.quantity is not None
-            else "—",
-            f"{source.unit_price:.2f}" if source.unit_price is not None else "—",
             source.calculation_note,
         )
         for column, value in enumerate(values):
             item = QTableWidgetItem(value)
-            item.setToolTip(source.date_description if column == 3 else value)
-            if 6 <= column <= 8:
+            item.setToolTip(source.date_description if column == 6 else value)
+            if 2 <= column <= 4:
                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             table.setItem(row, column, item)
 
