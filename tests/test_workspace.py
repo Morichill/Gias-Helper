@@ -170,6 +170,26 @@ class WorkspaceDatabaseTests(unittest.IsolatedAsyncioTestCase):
             unknown = await repo.browse_feed(session, repo.FeedFilters(period="unknown"), now, 0, 10)
             self.assertEqual([row.external_id for row in unknown], ["sub5"])
 
+    async def test_buyer_history_keys_same_name_organizations_by_registry_number(self) -> None:
+        async with self.db.write() as session:
+            for number, name, unp in (
+                ("A", "Больница № 2", "100000001"),
+                ("B", "ГУ Больница № 2", "100000001"),
+                ("C", "Больница № 2", "100000002"),
+                ("D", "БОЛЬНИЦА  № 2", None),
+                ("E", "Больница № 22", None),
+            ):
+                await repo.save_tender(session, CARD.model_copy(update={
+                    "external_id": number, "buyer_name": name, "buyer_unp": unp,
+                }))
+        async with self.db.read() as session:
+            precise = repo.FeedFilters(buyer=repo.BuyerScope("Больница № 2", "100000001"))
+            rows = await repo.browse_feed(session, precise, utc_now(), 0, 100)
+            self.assertEqual([row.external_id for row in rows], ["B", "A"])
+            by_name = repo.FeedFilters(buyer=repo.BuyerScope("Больница № 2"))
+            rows = await repo.browse_feed(session, by_name, utc_now(), 0, 100)
+            self.assertEqual([row.external_id for row in rows], ["D"])
+
     async def test_portal_startup_failure_does_not_discard_results_from_second_portal(self) -> None:
         from app.parsers.base import ParsedTender
 

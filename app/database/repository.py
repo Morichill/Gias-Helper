@@ -37,6 +37,12 @@ FeedOrder = Literal["new", "deadline", "score", "budget"]
 
 
 @dataclass(frozen=True)
+class BuyerScope:
+    name: str
+    unp: str | None = None
+
+
+@dataclass(frozen=True)
 class FeedFilters:
     search: str = ""
     portal: Portal | None = None
@@ -44,6 +50,7 @@ class FeedFilters:
     period: FeedPeriod = "all"
     order: FeedOrder = "new"
     tracked: bool = False
+    buyer: BuyerScope | None = None
 
 
 async def browse_feed(
@@ -56,6 +63,13 @@ async def browse_feed(
         query = query.where(Tender.workflow == filters.status)
     if filters.tracked:
         query = query.where(Tender.follow_up.is_not(None))
+    if buyer := filters.buyer:
+        if buyer.unp:
+            query = query.where(Tender.buyer_unp == buyer.unp)
+        else:
+            query = query.where(
+                Tender.buyer_unp.is_(None), func.rb_normalize(Tender.buyer_name) == norm(buyer.name),
+            )
     if filters.period in ("future", "week"):
         query = query.where(Tender.submission_deadline >= now)
     if filters.period == "week":

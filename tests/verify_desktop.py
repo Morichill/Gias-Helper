@@ -165,6 +165,11 @@ def exercise(app: QApplication, window: Window, output: Path, live: bool) -> Non
     assert cell(5) == "60"
     assert "4991996" in window.preview_number.text()
     assert "60/100" in window.preview_stats.text()
+    window.buyer_history.click()
+    wait(app, lambda: window.buyer_scope_label.isVisible() and window.feed_table.rowCount() == 1)
+    window.reset_feed_filters()
+    assert not window.buyer_scope_label.isVisible()
+    window.search.setText("4991996")
     window.change_workflow(2)
     wait(app, lambda: cell(6) == "В работе" and "В работе" in window.preview_stats.text())
     output.mkdir(parents=True, exist_ok=True)

@@ -52,7 +52,7 @@ from app.core.bid import CHECKS, DECISIONS, BidPlan
 from app.core.config import MINSK, Settings, data_directory
 from app.core.portfolio import PORTFOLIO_STATES, PRIORITIES, FollowUp, PortfolioEntry
 from app.database.models import SearchProfile, Tender
-from app.database.repository import FeedFilters
+from app.database.repository import BuyerScope, FeedFilters
 from app.database.types import Portal, Workflow
 
 from .backend import PAGE_SIZE, Backend, UiLog
@@ -156,6 +156,7 @@ class Window(QMainWindow):
         self.exiting = False
         self.loaded = False
         self.history_loaded = False
+        self.buyer_scope: BuyerScope | None = None
         self.tray = QSystemTrayIcon(
             self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon), self
         )
@@ -348,6 +349,9 @@ class Window(QMainWindow):
         order.addStretch(1)
         order.addWidget(button("Сбросить", self.reset_feed_filters))
         layout.addLayout(order)
+        self.buyer_scope_label = label("", "number", wrap=True)
+        self.buyer_scope_label.hide()
+        layout.addWidget(self.buyer_scope_label)
         self.feed_table = table(
             ["Номер", "Предмет закупки", "Портал", "Заказчик", "Подать до", "Балл", "Статус"], 1
         )
@@ -428,6 +432,9 @@ class Window(QMainWindow):
         ):
             layout.addWidget(field)
         self.preview_deadline.hide()
+        self.buyer_history = button("Закупки заказчика в архиве", self.show_buyer_history)
+        self.buyer_history.setEnabled(False)
+        layout.addWidget(self.buyer_history)
         layout.addStretch()
         return card
 
@@ -449,6 +456,9 @@ class Window(QMainWindow):
         layout.addLayout(line)
         follow_up = QHBoxLayout()
         follow_up.addStretch()
+        self.analysis_buyer_history = button("Архив заказчика", self.show_buyer_history)
+        self.analysis_buyer_history.setEnabled(False)
+        follow_up.addWidget(self.analysis_buyer_history)
         self.analysis_track = button("В портфель", lambda: self.edit_tracking(self.row))
         self.analysis_track.setEnabled(False)
         self.history_button = button("Редакции", lambda: self.request_revisions(self.row.id) if self.row else None)
@@ -544,11 +554,16 @@ class Window(QMainWindow):
                 search=self.search.text(), portal=Portal(portal) if portal else None,
                 status=Workflow(status) if status else None, period=self.feed_period.currentData(),
                 order=self.feed_order.currentData(), tracked=self.feed_tracked.isChecked(),
+                buyer=self.buyer_scope,
             ),
             self.page,
         )
 
     def reset_feed_filters(self) -> None:
+        self.buyer_scope = None
+        self.apply_feed_defaults()
+
+    def apply_feed_defaults(self) -> None:
         controls = (self.search, self.portal, self.status, self.feed_period, self.feed_order, self.feed_tracked)
         blockers = [QSignalBlocker(widget) for widget in controls]
         self.search.clear()
@@ -558,7 +573,18 @@ class Window(QMainWindow):
         for blocker in blockers:
             blocker.unblock()
         self.debounce.stop()
+        scope = self.buyer_scope
+        self.buyer_scope_label.setVisible(scope is not None)
+        if scope is not None:
+            identity = f"УНП {scope.unp}" if scope.unp else "точное название без УНП"
+            self.buyer_scope_label.setText(f"Архив заказчика · {scope.name} · {identity}")
         self.refresh_feed(True)
+
+    def show_buyer_history(self) -> None:
+        if self.row is not None:
+            self.buyer_scope = BuyerScope(self.row.buyer_name, self.row.buyer_unp)
+            self.tabs.setCurrentIndex(0)
+            self.apply_feed_defaults()
 
     def turn_page(self, step: int) -> None:
         self.page = max(0, self.page + step)
@@ -599,7 +625,7 @@ class Window(QMainWindow):
         self.feed_empty.setText(
             "Совпадений нет. Измените запрос или сбросьте фильтры."
             if (self.search.text().strip() or self.portal.currentData() or self.status.currentData()
-                or self.feed_period.currentIndex() or self.feed_tracked.isChecked())
+                or self.feed_period.currentIndex() or self.feed_tracked.isChecked() or self.buyer_scope)
             else "Лента пуста. Добавьте поисковый профиль и нажмите «Проверить порталы»."
         )
         self.feed_caption.setText(
@@ -619,6 +645,7 @@ class Window(QMainWindow):
                 self.bid_button.setEnabled(False)
                 self.market_button.setEnabled(False)
                 self.analysis_track.setEnabled(False)
+                self.analysis_buyer_history.setEnabled(False)
                 self.history_button.setEnabled(False)
         else:
             self.update_feed_actions()
@@ -660,6 +687,7 @@ class Window(QMainWindow):
         )
         self.preview_title.setText(row.title if row else "")
         self.preview_buyer.setText(row.buyer_name if row else "")
+        self.buyer_history.setEnabled(row is not None)
         date = row.submission_deadline if row else None
         self.preview_deadline.setVisible(bool(row))
         self.preview_deadline.setText(
@@ -694,6 +722,7 @@ class Window(QMainWindow):
         self.bid_button.setEnabled(False)
         self.market_button.setEnabled(False)
         self.analysis_track.setEnabled(False)
+        self.analysis_buyer_history.setEnabled(False)
         self.history_button.setEnabled(False)
         self.bid_button.setText("Подготовить заявку")
         self.disable_feed_actions()
@@ -755,6 +784,7 @@ class Window(QMainWindow):
         self.bid_button.setEnabled(True)
         self.market_button.setEnabled(True)
         self.analysis_track.setEnabled(True)
+        self.analysis_buyer_history.setEnabled(True)
         self.analysis_track.setText("В портфеле" if row.follow_up is not None else "В портфель")
         self.history_button.setEnabled(True)
         self.update_bid_caption()
