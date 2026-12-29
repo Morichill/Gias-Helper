@@ -36,7 +36,7 @@ Package: rb-tender-monitor
 Version: $version
 Architecture: $arch
 Maintainer: RB Tender Monitor <33785411+Morichill@users.noreply.github.com>
-Depends: libc6 (>= 2.39), libstdc++6, libatomic1, libasound2t64, libatk1.0-0t64, libatk-bridge2.0-0t64, libatspi2.0-0t64, libcups2t64, libdbus-1-3, libdrm2, libgbm1, libglib2.0-0t64, libnspr4, libnss3, libx11-6, libxcb1, libxcomposite1, libxdamage1, libxext6, libxfixes3, libxkbcommon0, libxrandr2, libfontconfig1, libfreetype6, libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, libxcb-keysyms1, libxcb-render-util0, libxcb-shape0, libxcb-xinerama0, libxcb-xkb1, libegl1, libgl1, fonts-dejavu-core, libarchive-tools, tesseract-ocr-rus, tesseract-ocr-eng
+Depends: libc6 (>= 2.39), libstdc++6, libatomic1, libasound2t64, libatk1.0-0t64, libatk-bridge2.0-0t64, libatspi2.0-0t64, libcups2t64, libdbus-1-3, libdrm2, libgbm1, libglib2.0-0t64, libnspr4, libnss3, libx11-6, libxcb1, libxcomposite1, libxdamage1, libxext6, libxfixes3, libxkbcommon0, libxrandr2, libfontconfig1, libfreetype6, libxkbcommon-x11-0, libxcb-cursor0, libxcb-icccm4, libxcb-keysyms1, libxcb-render-util0, libxcb-shape0, libxcb-xinerama0, libxcb-xkb1, libegl1, libgl1, fonts-dejavu-core, libarchive-tools, tesseract-ocr, tesseract-ocr-rus, tesseract-ocr-eng
 Section: office
 Priority: optional
 Description: Public procurement desktop application

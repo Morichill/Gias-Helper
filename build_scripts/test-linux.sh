@@ -6,6 +6,9 @@ report=$(realpath -m "${2:?Pass a report directory}")
 mkdir -p "$report"
 work=$(mktemp -d)
 cleanup() {
+    if test -f "$work/data/desktop.log"; then
+        cp "$work/data/desktop.log" "$report/desktop.log"
+    fi
     sudo dpkg --purge rb-tender-monitor || true
     rm -rf -- "$work"
 }
@@ -18,7 +21,11 @@ test "$(dpkg-deb -f "$package" Architecture)" = "$(dpkg --print-architecture)"
 export RB_TENDER_HOME="$work/data"
 export PLAYWRIGHT_BROWSERS_PATH="$work/empty-browser-cache"
 export QT_QPA_PLATFORM=xcb
-timeout 180 xvfb-run -a /usr/bin/rb-tender-monitor --smoke-test "$report/runtime.json"
+if ! timeout 180 xvfb-run -a /usr/bin/rb-tender-monitor --smoke-test "$report/runtime.json"; then
+    test ! -f "$report/runtime.json" || cat "$report/runtime.json"
+    test ! -f "$work/data/desktop.log" || cat "$work/data/desktop.log"
+    exit 1
+fi
 python3 - "$report/runtime.json" <<'PY'
 import json
 import sys
