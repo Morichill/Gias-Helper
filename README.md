@@ -8,18 +8,18 @@
 
 ## Установка
 
-Выберите завершившуюся сборку на вкладке [GitHub Actions](https://github.com/Morichill/Gias-Helper/actions/workflows/installers.yml) и скачайте нужный архив из раздела **Artifacts**.
+| Система | Архитектура | Скачать v1.2.0 |
+|---|---|---|
+| Windows 11 | x86‑64 | [Setup-Windows-11-x64.exe](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/Setup-Windows-11-x64.exe), проверен на чистой Windows 11 без Python |
+| Windows 11 | ARM64 | [Setup-Windows-x64.exe](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/Setup-Windows-x64.exe), запуск через эмуляцию x64 |
+| Ubuntu 24.04 | x86‑64 | [rb-tender-monitor_1.2.0_amd64.deb](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/rb-tender-monitor_1.2.0_amd64.deb) |
+| Ubuntu 24.04 | ARM64 | [rb-tender-monitor_1.2.0_arm64.deb](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/rb-tender-monitor_1.2.0_arm64.deb) |
 
-| Система | Архитектура | Артефакт | Установщик |
-|---|---|---|---|
-| Windows 11 | x86‑64 | `windows-x64` | `Setup.exe` |
-| Windows 11 | ARM64 | `windows-x64` | `Setup.exe`, приложение запускается через эмуляцию x64 |
-| Ubuntu 24.04 | x86‑64 | `linux-amd64` | `rb-tender-monitor_1.2.0_amd64.deb` |
-| Ubuntu 24.04 | ARM64 | `linux-arm64` | `rb-tender-monitor_1.2.0_arm64.deb` |
+[Страница релиза](https://github.com/Morichill/Gias-Helper/releases/tag/v1.2.0) · [SHA-256](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/SHA256SUMS.txt) · [Отчёт проверки](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/verification-report.md) · [Журналы проверки](https://github.com/Morichill/Gias-Helper/releases/download/v1.2.0/verification-logs.zip)
 
 Установщики включают Python, Qt и Chromium Headless Shell. Для мониторинга порталов требуется интернет. Windows-версия включает Tesseract и 7-Zip, пакет Ubuntu устанавливает системные зависимости через `apt`.
 
-**Windows.** Запустите `Setup.exe` и откройте RB Tender Monitor через ярлык на рабочем столе или меню «Пуск». Удаление доступно через «Установленные приложения». Данные хранятся в `%LOCALAPPDATA%\RB Tender Monitor`.
+**Windows.** Запустите скачанный установщик и откройте RB Tender Monitor через ярлык на рабочем столе или меню «Пуск». Удаление доступно через «Установленные приложения». Данные хранятся в `%LOCALAPPDATA%\RB Tender Monitor`.
 
 **Ubuntu.** Распакуйте артефакт и установите пакет из его каталога.
 
