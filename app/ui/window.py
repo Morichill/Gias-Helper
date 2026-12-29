@@ -154,6 +154,7 @@ class Window(QMainWindow):
         self.alert_id: int | None = None
         self.running = False
         self.exiting = False
+        self.shutdown_complete = False
         self.loaded = False
         self.history_loaded = False
         self.buyer_scope: BuyerScope | None = None
@@ -525,9 +526,12 @@ class Window(QMainWindow):
         self.tabs.addTab(widget, "Настройки и логи")
 
     def ready(self) -> None:
+        self.loaded = True
+        if self.exiting:
+            self.worker.shutdown()
+            return
         self.market.restore_draft()
         self.market.setEnabled(True)
-        self.loaded = True
         self.tabs.setEnabled(True)
         self.run_button.setEnabled(True)
         self.scan_action.setEnabled(True)
@@ -1050,6 +1054,9 @@ class Window(QMainWindow):
             self.feed_table.setColumnHidden(3, self.width() < 1110)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self.shutdown_complete:
+            event.accept()
+            return
         event.ignore()
         if self.can_hide() and not self.exiting:
             self.hide()
@@ -1066,18 +1073,18 @@ class Window(QMainWindow):
         self.run_button.setEnabled(False)
         self.scan_action.setEnabled(False)
         self.statusBar().showMessage("Завершаем текущие операции")
-        if self.worker.isRunning() and self.loaded:
-            self.worker.shutdown()
-        elif self.worker.isRunning():
-            self.worker.ready.connect(self.worker.shutdown)
+        if self.worker.isRunning():
+            if self.loaded:
+                self.worker.shutdown()
         else:
             self.finished()
 
     def finished(self) -> None:
-        if self.exiting:
+        if self.exiting and not self.shutdown_complete:
+            self.shutdown_complete = True
             logging.getLogger().removeHandler(self.handler)
             self.tray.hide()
-            QApplication.quit()
+            QTimer.singleShot(0, QApplication.quit)
 
 
 def configure_app(app: QApplication) -> None:
