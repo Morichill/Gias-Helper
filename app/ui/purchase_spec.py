@@ -2,25 +2,20 @@
 
 from collections.abc import Callable
 from html import escape
-from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 
-from pydantic import ValidationError
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDragMoveEvent, QDropEvent
+from PySide6.QtCore import QSignalBlocker, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QDialog,
     QDialogButtonBox,
-    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QTableWidget,
@@ -30,21 +25,16 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.config import MINSK
-from app.core.product_card import FactOrigin, ProductCard, plain_text, product_origin
-from app.core.product_http import MAX_URL, product_url
+from app.core.product_card import FactOrigin, plain_text, product_origin
 from app.core.purchase_spec import (
     MAX_REQUIREMENTS,
     QUANTITY,
     PurchaseSpec,
     SpecRow,
-    docx_bytes,
     listing_source,
     pasted_requirements,
-    prepare_purchase_spec,
 )
 from app.core.text import norm
-
-from .files import JsonDraftStore, atomic_write
 
 ORIGINS = {"schema": "Карточка", "table": "Таблица сайта", "manual": "Вручную"}
 
@@ -80,75 +70,16 @@ def dialog_buttons(dialog: QDialog, layout: QVBoxLayout | QFormLayout) -> QDialo
     return buttons
 
 
-class ProductLinkEdit(QLineEdit):
-    link_dropped = Signal()
-
-    @staticmethod
-    def link(event: QDropEvent) -> QUrl | None:
-        links = event.mimeData().urls()
-        if len(links) == 1 and links[0].scheme() in ("http", "https"):
-            return links[0]
-        return None
-
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if self.link(event):
-            event.acceptProposedAction()
-        else:
-            super().dragEnterEvent(event)
-
-    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
-        if self.link(event):
-            event.acceptProposedAction()
-        else:
-            super().dragMoveEvent(event)
-
-    def dropEvent(self, event: QDropEvent) -> None:
-        if link := self.link(event):
-            self.setText(link.toString(QUrl.ComponentFormattingOption.FullyEncoded))
-            event.acceptProposedAction()
-            self.link_dropped.emit()
-        else:
-            super().dropEvent(event)
-
-
-class PurchaseSpecPage(QWidget):
-    import_requested = Signal(str)
-    cancel_requested = Signal()
+class PurchaseSpecEditor(QWidget):
     price_added = Signal(object)
     archive_requested = Signal(str)
+    changed = Signal()
 
-    def __init__(self, draft_path: Path | None) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self.store = JsonDraftStore(draft_path, PurchaseSpec) if draft_path is not None else None
         self.saved = PurchaseSpec()
-        self.autosave = False
-        self.pending = False
-        self.timer = QTimer(self, singleShot=True, interval=500)
-        self.timer.timeout.connect(self.flush_draft)
-
         root = QVBoxLayout(self)
-        title = QLabel("Техническое задание по ссылке")
-        title.setObjectName("panelTitle")
-        root.addWidget(title)
-        row = QHBoxLayout()
-        self.url = ProductLinkEdit(placeholderText="Публичная ссылка на карточку товара")
-        self.url.setAccessibleName("Публичная ссылка на карточку товара")
-        self.url.setMaxLength(MAX_URL * 2)
-        self.url.setClearButtonEnabled(True)
-        row.addWidget(self.url, 1)
-        self.load_button = action(row, "Загрузить товар", self.load_product, primary=True)
-        self.cancel_button = action(row, "Отменить", self.cancel_import)
-        self.cancel_button.hide()
-        self.manual_button = action(row, "Вставить данные", self.paste_rows)
-        self.url.returnPressed.connect(self.load_product)
-        self.url.link_dropped.connect(self.load_product)
-        root.addLayout(row)
-        self.status = QLabel(
-            "Вставьте ссылку, проверьте характеристики и заполните реквизиты закупки.",
-            textFormat=Qt.TextFormat.PlainText, wordWrap=True,
-        )
-        self.status.setObjectName("muted")
-        root.addWidget(self.status)
+        self.status = QLabel(textFormat=Qt.TextFormat.PlainText, wordWrap=True)
 
         source_row = QHBoxLayout()
         self.source_details = QLabel(textFormat=Qt.TextFormat.PlainText, wordWrap=True)
@@ -156,6 +87,8 @@ class PurchaseSpecPage(QWidget):
         source_row.addWidget(self.source_details, 1)
         self.open_source = action(source_row, "Источник", self.visit_source)
         self.add_price = action(source_row, "Цена в подборку", self.transfer_price)
+        action(source_row, "Вставить данные", self.paste_rows)
+        action(source_row, "Найти в архиве", self.search_archive)
         root.addLayout(source_row)
 
         subject_row = QHBoxLayout()
@@ -194,21 +127,8 @@ class PurchaseSpecPage(QWidget):
         self.rows_label = QLabel(textFormat=Qt.TextFormat.PlainText)
         rows.addWidget(self.rows_label, 1)
         self.terms_button = action(rows, "Поставка и приёмка", self.edit_terms)
-        action(rows, "Найти в архиве", self.search_archive)
         root.addLayout(rows)
-        self.draft_notice = QLabel(textFormat=Qt.TextFormat.PlainText, wordWrap=True)
-        self.draft_notice.setObjectName("muted")
-        self.draft_notice.hide()
-        root.addWidget(self.draft_notice)
-
-        files = QHBoxLayout()
-        self.new_button = action(files, "Новый", self.new_draft)
-        self.open_button = action(files, "Открыть", self.open_draft)
-        action(files, "Сохранить", lambda: self.write_file("json"))
-        self.appendix = QCheckBox("Справка об источнике")
-        files.addWidget(self.appendix, 1)
-        action(files, "Выгрузить DOCX", lambda: self.write_file("docx"), primary=True)
-        root.addLayout(files)
+        root.addWidget(self.status)
         self.present(PurchaseSpec())
 
     def current(self) -> PurchaseSpec:
@@ -230,8 +150,6 @@ class PurchaseSpecPage(QWidget):
         )
 
     def present(self, draft: PurchaseSpec) -> None:
-        if self.saved.source != draft.source:
-            self.appendix.setChecked(False)
         self.saved = draft
         fields = (self.subject, self.quantity, self.unit, self.okrb)
         with QSignalBlocker(self.table), QSignalBlocker(self.subject), QSignalBlocker(self.quantity), \
@@ -241,7 +159,7 @@ class PurchaseSpecPage(QWidget):
             self.table.setRowCount(0)
             for rule in draft.requirements:
                 self.insert_row(rule)
-        self.url.setText(draft.source.url if draft.source else "")
+        self.status.clear()
         self.refresh_source()
         self.update_row_actions()
 
@@ -250,9 +168,7 @@ class PurchaseSpecPage(QWidget):
         self.source_details.setVisible(source is not None)
         self.open_source.setVisible(bool(source and source.url))
         self.add_price.setVisible(bool(source and source.price and source.url))
-        self.appendix.setEnabled(source is not None)
         if source is None:
-            self.appendix.setChecked(False)
             self.source_details.clear()
             return
         price = f" · {source.price.amount:.2f} {source.price.currency}" if source.price else ""
@@ -262,16 +178,17 @@ class PurchaseSpecPage(QWidget):
         self.source_details.setToolTip("<qt>" + "<br>".join(escape(value) for value in details if value) + "</qt>")
 
     def insert_row(self, value: SpecRow) -> None:
-        index = self.table.rowCount()
-        self.table.insertRow(index)
-        mark = QTableWidgetItem()
-        mark.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
-        mark.setCheckState(Qt.CheckState.Checked if value.included else Qt.CheckState.Unchecked)
-        origin = QTableWidgetItem(ORIGINS[value.origin])
-        origin.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
-        origin.setData(Qt.ItemDataRole.UserRole, value.origin)
-        for column, item in enumerate((mark, QTableWidgetItem(value.parameter), QTableWidgetItem(value.requirement), origin)):
-            self.table.setItem(index, column, item)
+        with QSignalBlocker(self.table):
+            index = self.table.rowCount()
+            self.table.insertRow(index)
+            mark = QTableWidgetItem()
+            mark.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
+            mark.setCheckState(Qt.CheckState.Checked if value.included else Qt.CheckState.Unchecked)
+            origin = QTableWidgetItem(ORIGINS[value.origin])
+            origin.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
+            origin.setData(Qt.ItemDataRole.UserRole, value.origin)
+            for column, item in enumerate((mark, QTableWidgetItem(value.parameter), QTableWidgetItem(value.requirement), origin)):
+                self.table.setItem(index, column, item)
 
     def update_row_actions(self) -> None:
         count = self.table.rowCount()
@@ -279,8 +196,8 @@ class PurchaseSpecPage(QWidget):
             mark.checkState() == Qt.CheckState.Checked for row in range(count)
             if (mark := self.table.item(row, 0)) is not None
         )
-        self.add_button.setEnabled(count < MAX_REQUIREMENTS and not self.pending)
-        self.remove_button.setEnabled(bool(self.table.selectedItems()) and not self.pending)
+        self.add_button.setEnabled(count < MAX_REQUIREMENTS)
+        self.remove_button.setEnabled(bool(self.table.selectedItems()))
         self.rows_label.setText(f"В задании {active} из {count}")
 
     def add_row(self) -> None:
@@ -300,71 +217,6 @@ class PurchaseSpecPage(QWidget):
             for index in indexes:
                 self.table.removeRow(index)
         self.schedule_draft()
-
-    def set_pending(self, pending: bool) -> None:
-        self.pending = pending
-        self.url.setEnabled(not pending)
-        self.load_button.setEnabled(not pending)
-        self.manual_button.setEnabled(not pending)
-        self.new_button.setEnabled(not pending)
-        self.open_button.setEnabled(not pending)
-        self.table.setEnabled(not pending)
-        self.cancel_button.setVisible(pending)
-        self.cancel_button.setEnabled(pending)
-        self.update_row_actions()
-
-    def load_product(self) -> None:
-        if self.pending:
-            return
-        try:
-            url = product_url(self.url.text())
-        except ValueError as exc:
-            self.status.setText(str(exc))
-            return
-        if self.table.rowCount() and QMessageBox.question(
-            self, "Загрузить другой товар", "Заменить строки требований характеристиками из новой карточки?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
-        ) != QMessageBox.StandardButton.Yes:
-            return
-        self.set_pending(True)
-        self.status.setText("Загружаем карточку товара…")
-        self.import_requested.emit(url)
-
-    def cancel_import(self) -> None:
-        self.cancel_button.setEnabled(False)
-        self.status.setText("Отменяем загрузку…")
-        self.cancel_requested.emit()
-
-    def import_failed(self, message: str) -> None:
-        self.set_pending(False)
-        self.status.setText(message)
-
-    def show_products(self, options: list[ProductCard]) -> None:
-        self.set_pending(False)
-        if not options:
-            self.status.setText("Загрузка отменена.")
-            return
-        card = options[0]
-        if len(options) > 1:
-            names = [
-                f"{index}. {candidate.title} · {candidate.model or candidate.sku or len(candidate.facts)}"
-                for index, candidate in enumerate(options, 1)
-            ]
-            selected, accepted = QInputDialog.getItem(
-                self, "Выбор товара", "На странице несколько карточек. Укажите нужную.", names, editable=False,
-            )
-            if not accepted:
-                self.status.setText("Карточка не выбрана. Открытый черновик сохранён.")
-                return
-            card = options[names.index(selected)]
-        draft = prepare_purchase_spec(card, self.current())
-        self.present(draft)
-        if card.facts:
-            self.status.setText(f"Импортировано {len(card.facts)} характеристик. Уточните требования и отметьте нужные строки.")
-        else:
-            self.status.setText("Карточка загружена. В ней нет распознанных характеристик, добавьте строки вручную.")
-        self.schedule_draft()
-        self.subject.setFocus()
 
     def paste_rows(self) -> None:
         text, accepted = QInputDialog.getMultiLineText(
@@ -447,97 +299,6 @@ class PurchaseSpecPage(QWidget):
                 return
             self.price_added.emit(source)
 
-    def restore_draft(self) -> None:
-        if self.store is None:
-            return
-        try:
-            draft = self.store.read()
-        except (OSError, ValueError):
-            self.notice("Черновик не прочитан. Сохраните работу в отдельный JSON.")
-            return
-        if draft is not None:
-            self.present(draft)
-            self.notice("Локальный черновик восстановлен.")
-        self.autosave = True
-
-    def notice(self, message: str) -> None:
-        self.draft_notice.setText(message)
-        self.draft_notice.setVisible(bool(message))
-
     def schedule_draft(self) -> None:
         self.update_row_actions()
-        if self.autosave:
-            self.timer.start()
-
-    def flush_draft(self) -> None:
-        self.timer.stop()
-        if self.store is None or not self.autosave:
-            return
-        try:
-            self.store.write(self.current())
-        except (OSError, ValueError) as exc:
-            self.notice(f"Черновик не сохранён. {exc}")
-        else:
-            self.notice("Черновик сохранён автоматически.")
-
-    def confirm_replace(self) -> bool:
-        if self.pending:
-            return False
-        if self.current() == PurchaseSpec():
-            return True
-        return QMessageBox.question(
-            self, "Открытое задание", "Заменить текущее задание? Сохраните его в JSON, если нужно вернуться к нему.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
-        ) == QMessageBox.StandardButton.Yes
-
-    def new_draft(self) -> None:
-        if self.confirm_replace():
-            self.present(PurchaseSpec())
-            self.status.setText("Вставьте ссылку на товар или добавьте требования вручную.")
-            self.schedule_draft()
-
-    def open_draft(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Открыть задание", "", "Задание (*.json)")
-        if not path or not self.confirm_replace():
-            return
-        try:
-            with Path(path).open("rb") as stream:
-                data = stream.read(1024 * 1024 + 1)
-            if len(data) > 1024 * 1024:
-                raise ValueError("Файл задания превышает 1 МБ.")
-            draft = PurchaseSpec.model_validate_json(data)
-        except (OSError, ValidationError, ValueError):
-            self.status.setText("Файл задания не удалось прочитать. Открытый черновик сохранён.")
-            return
-        self.present(draft)
-        self.status.setText("Задание открыто.")
-        self.schedule_draft()
-
-    def write_file(self, kind: Literal["docx", "json"]) -> None:
-        draft = self.current()
-        try:
-            if kind == "docx":
-                content = docx_bytes(draft, include_source=self.appendix.isChecked())
-            else:
-                content = draft.model_dump_json(indent=2).encode("utf-8")
-        except ValueError as exc:
-            self.status.setText(str(exc))
-            return
-        caption = "Задание Word (*.docx)" if kind == "docx" else "Черновик задания (*.json)"
-        path, _ = QFileDialog.getSaveFileName(self, "Сохранить задание", f"Техническое задание.{kind}", caption)
-        if not path:
-            return
-        target = Path(path)
-        if target.suffix.casefold() != f".{kind}":
-            target = target.with_name(f"{target.name}.{kind}")
-            if target.exists() and QMessageBox.question(
-                self, "Перезапись файла", "Файл с этим именем уже существует. Заменить его?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
-            ) != QMessageBox.StandardButton.Yes:
-                return
-        try:
-            atomic_write(target, content)
-        except OSError as exc:
-            self.status.setText(f"Не удалось сохранить задание. {exc}")
-        else:
-            self.status.setText(f"Сохранено — {target.name}")
+        self.changed.emit()

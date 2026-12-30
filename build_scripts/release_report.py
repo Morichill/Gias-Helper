@@ -28,7 +28,7 @@ def require_passed(report: dict[str, Any], fields: tuple[str, ...], platform: st
 
 
 def verify_runtime(report: dict[str, Any], platform: str) -> str:
-    for field in ("frozen", "seller", "buyer", "portfolio", "purchase_spec"):
+    for field in ("frozen", "seller", "buyer", "portfolio", "purchase_spec", "procurement_price"):
         require(report.get(field) is True, f"{platform} did not verify {field}")
     chromium = report.get("chromium")
     if not isinstance(chromium, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", chromium):
@@ -60,7 +60,7 @@ def main() -> None:
         "",
         f"Коммит `{os.environ['GITHUB_SHA']}`. [Прогон GitHub Actions]({run_url}).",
         "",
-        "| Среда проверки | Установщик | Запуск | Chromium | OCR | ТЗ в DOCX | Удаление |",
+        "| Среда проверки | Установщик | Запуск | Chromium | OCR | ТЗ и обоснование в DOCX | Удаление |",
         "|---|---|---|---|---|---|---|",
     ]
     evidence = {}

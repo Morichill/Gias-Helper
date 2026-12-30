@@ -7,6 +7,7 @@ from io import BytesIO
 from typing import Self
 
 from docx import Document
+from docx.document import Document as WordDocument
 from docx.shared import Cm, Pt, RGBColor
 from pydantic import Field, TypeAdapter, ValidationError, field_validator, model_validator
 
@@ -151,10 +152,9 @@ def listing_source(card: ProductCard, pack_quantity: Decimal, unit: str) -> Mark
     )
 
 
-def docx_bytes(spec: PurchaseSpec, include_source: bool = False) -> bytes:
-    quantity = spec.require_export_data()
+def spec_document(title: str) -> WordDocument:
     document = Document()
-    document.core_properties.title = f"Техническое задание — {spec.subject}"
+    document.core_properties.title = title
     section = document.sections[0]
     section.top_margin = section.bottom_margin = Cm(2)
     section.left_margin = section.right_margin = Cm(2.2)
@@ -163,14 +163,19 @@ def docx_bytes(spec: PurchaseSpec, include_source: bool = False) -> bytes:
     normal.font.size = Pt(11)
     for name in ("Title", "Heading 1"):
         document.styles[name].font.color.rgb = RGBColor.from_string("233665")
-    document.add_heading("Техническое задание", 0)
+    document.add_heading(title, 0)
     document.add_paragraph("Проект для согласования").runs[0].italic = True
-    document.add_heading("Предмет закупки", 1)
+    return document
+
+
+def add_spec(document: WordDocument, spec: PurchaseSpec, heading: str) -> None:
+    quantity = spec.require_export_data()
+    document.add_heading(heading, 1)
     document.add_paragraph(spec.subject)
     document.add_paragraph(f"Количество — {quantity.normalize():f} {spec.unit}")
     if spec.okrb:
         document.add_paragraph(f"Код ОКРБ — {spec.okrb}")
-    document.add_heading("Требования к товару", 1)
+    document.add_heading("Требования к товару", 2)
     table = document.add_table(rows=1, cols=2)
     table.style = "Light Shading Accent 1"
     table.rows[0].cells[0].text = "Параметр"
@@ -183,22 +188,36 @@ def docx_bytes(spec: PurchaseSpec, include_source: bool = False) -> bytes:
         ("Гарантия", spec.warranty),
         ("Приёмка и сопроводительные документы", spec.acceptance),
     ):
-        document.add_heading(heading, 1)
+        document.add_heading(heading, 2)
         document.add_paragraph(content or "Уточнить при согласовании.")
-    if include_source and spec.source is not None:
-        source = spec.source
+
+
+def add_product_reference(document: WordDocument, source: ProductCard, separate: bool = True) -> None:
+    if separate:
         document.add_heading("Справка об источнике", 1).paragraph_format.page_break_before = True
-        document.add_paragraph(source.title)
-        for caption, value in (
-            ("Бренд", source.brand), ("Модель", source.model), ("Артикул", source.sku),
-            ("Адрес", source.url),
-        ):
-            if value:
-                document.add_paragraph(f"{caption} — {value}")
-        moment = source.observed_at.astimezone(MINSK)
-        document.add_paragraph(f"Источник проверен {moment:%d.%m.%Y %H:%M} (Минск).")
-        if source.price is not None:
-            document.add_paragraph(f"Цена на странице — {source.price.amount:.2f} {source.price.currency}")
+    document.add_paragraph(source.title)
+    for caption, value in (
+        ("Бренд", source.brand), ("Модель", source.model), ("Артикул", source.sku),
+        ("Адрес", source.url),
+    ):
+        if value:
+            document.add_paragraph(f"{caption} — {value}")
+    moment = source.observed_at.astimezone(MINSK)
+    document.add_paragraph(f"Источник проверен {moment:%d.%m.%Y %H:%M} (Минск).")
+    if source.price is not None:
+        document.add_paragraph(f"Цена на странице — {source.price.amount:.2f} {source.price.currency}")
+
+
+def serialize_docx(document: WordDocument) -> bytes:
     with BytesIO() as output:
         document.save(output)
         return output.getvalue()
+
+
+def docx_bytes(spec: PurchaseSpec, include_source: bool = False) -> bytes:
+    document = spec_document("Техническое задание")
+    document.core_properties.title = f"Техническое задание — {spec.subject}"
+    add_spec(document, spec, "Предмет закупки")
+    if include_source and spec.source is not None:
+        add_product_reference(document, spec.source)
+    return serialize_docx(document)

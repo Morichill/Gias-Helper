@@ -33,7 +33,7 @@ from pathlib import Path
 
 r = json.loads(Path(sys.argv[1]).read_text())
 assert r["frozen"] and r["chromium"] and r["seller"] and r["buyer"] and r["portfolio"]
-assert r["purchase_spec"]
+assert r["purchase_spec"] and r["procurement_price"]
 assert r["tabs"] == 7 and r["schema"] == "0005" and "ЗАКУПК" in r["ocr"].upper()
 PY
 timeout 70 xvfb-run -a dbus-run-session -- bash -c '

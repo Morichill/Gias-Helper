@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import time
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,6 +15,9 @@ from playwright.async_api import async_playwright
 from PySide6.QtWidgets import QApplication
 
 from app.analyzer.ocr import recognize
+from app.core.market import MarketSource
+from app.core.procurement import PriceEvidence, ProcurementDraft, ProcurementLine
+from app.core.procurement_report import procurement_docx
 from app.core.product_card import parse_product_page
 from app.core.product_http import ProductPage
 from app.core.purchase_spec import PurchaseSpec, docx_bytes, prepare_purchase_spec
@@ -50,14 +54,35 @@ def verify_purchase_spec(window: Window) -> bool:
     draft = prepare_purchase_spec(card, PurchaseSpec(subject="Офисная бумага", quantity="2", unit="уп."))
     with ZipFile(BytesIO(docx_bytes(draft))) as document:
         body = document.read("word/document.xml").decode("utf-8")
-    spec = window.market.spec
-    spec.present(draft)
+    spec = window.market.procurement
+    spec.present(ProcurementDraft(lines=(ProcurementLine(spec=draft),)))
     return (
         window.market.views.indexOf(spec) >= 0
-        and spec.current() == draft
+        and spec.current().lines[0].spec == draft
         and all(value in body for value in ("Офисная бумага", "Format", "A4"))
         and "catalog.example.com" not in body
     )
+
+
+def verify_procurement(window: Window) -> bool:
+    page = window.market.procurement
+    initial = page.current().lines[0].spec
+    price = PriceEvidence(source=MarketSource(
+        kind="quote", title="Контрольный товар", origin="Контрольный поставщик",
+        amount=Decimal("3.25"), quantity=Decimal(1), unit="уп.", included=True,
+    ))
+    item = ProcurementLine(spec=initial, evidence=(price,))
+    second = item.model_copy(update={"spec": initial.model_copy(update={"subject": "Бумага цветная"})})
+    draft = ProcurementDraft(lines=(item, second))
+    page.present(draft)
+    page.views.setCurrentIndex(1)
+    page.prices.basis.setText("Контроль условий сопоставимости")
+    page.selector.setCurrentIndex(1)
+    with ZipFile(BytesIO(procurement_docx(page.current()))) as document:
+        body = document.read("word/document.xml").decode("utf-8")
+    return all(value in body for value in (
+        "Офисная бумага", "Бумага цветная", "Контроль условий сопоставимости", "Итого — 13,00 BYN",
+    ))
 
 
 async def browser() -> str:
@@ -112,6 +137,7 @@ def run_smoke(output: Path) -> int:
                 status["portfolio"] = window.tabs.indexOf(window.portfolio) >= 0
                 try:
                     status["purchase_spec"] = verify_purchase_spec(window)
+                    status["procurement_price"] = status["purchase_spec"] and verify_procurement(window)
                     status["ocr"] = verify_ocr()
                     if "ЗАКУПК" not in status["ocr"].upper():
                         raise ValueError("Русский OCR не распознал тестовую строку")
@@ -151,4 +177,5 @@ def run_smoke(output: Path) -> int:
         or not status.get("buyer")
         or not status.get("portfolio")
         or not status.get("purchase_spec")
+        or not status.get("procurement_price")
     )

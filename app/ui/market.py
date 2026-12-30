@@ -43,7 +43,7 @@ from app.core.market import (
 
 from .files import atomic_write
 from .market_draft import DraftStore, MarketDraft
-from .purchase_spec import PurchaseSpecPage
+from .procurement import ProcurementPage
 
 
 def source_table() -> QTableWidget:
@@ -255,11 +255,13 @@ class MarketPage(QWidget):
         study_layout.addLayout(files)
         self.views.addTab(study_page, "Подборка и расчёт")
         spec_path = draft_path.with_name("purchase-spec.json") if draft_path is not None else None
-        self.spec = PurchaseSpecPage(spec_path)
-        self.spec.price_added.connect(self.add_catalog_price)
-        self.spec.archive_requested.connect(self.search_from_spec)
-        self.views.addTab(self.spec, "Задание по ссылке")
-        self.views.currentChanged.connect(lambda _: search_panel.setVisible(self.views.currentWidget() is not self.spec))
+        self.procurement = ProcurementPage(spec_path)
+        self.procurement.editor.price_added.connect(self.add_catalog_price)
+        self.procurement.editor.archive_requested.connect(self.search_from_spec)
+        self.views.addTab(self.procurement, "Подготовка закупки")
+        self.views.currentChanged.connect(
+            lambda _: search_panel.setVisible(self.views.currentWidget() is not self.procurement)
+        )
         self.render_estimates()
 
     def add_catalog_price(self, source: MarketSource) -> None:

@@ -71,7 +71,7 @@ try {
     $result = Get-Content -LiteralPath $smokeFile -Raw -Encoding UTF8 | ConvertFrom-Json
     if (-not $result.frozen -or $result.tabs -ne 7 -or $result.schema -ne '0005' -or
         -not $result.chromium -or -not $result.seller -or -not $result.buyer -or
-        -not $result.portfolio -or -not $result.purchase_spec) {
+        -not $result.portfolio -or -not $result.purchase_spec -or -not $result.procurement_price) {
         throw 'Не подтверждены все компоненты приложения.'
     }
 

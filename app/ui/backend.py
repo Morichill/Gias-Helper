@@ -24,7 +24,9 @@ from app.core.market import (
 )
 from app.core.monitor_service import TenderMonitorService
 from app.core.portfolio import FollowUp, PortfolioEntry
-from app.core.product_card import ProductCard, import_product
+from app.core.procurement_search import Comparison, find_comparisons
+from app.core.product_card import ProductCard
+from app.core.purchase_spec import PurchaseSpec
 from app.core.scheduler import MonitorScheduler
 from app.core.text import norm
 from app.database import repository as repo
@@ -94,9 +96,6 @@ class Backend(QThread):
     def cancel_market(self) -> None:
         self.cancel_request("market")
 
-    def cancel_product(self) -> None:
-        self.cancel_request("product")
-
     def cancel_request(self, name: str) -> None:
         def cancel() -> None:
             if task := self.cancellable.get(name):
@@ -130,14 +129,22 @@ class Backend(QThread):
             task = self.loop.create_task(execute())
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
-            if name in ("market", "product"):
+            if name in ("market", "procurement-batch", "procurement-search"):
                 self.cancellable[name] = task
                 task.add_done_callback(lambda completed: self.finish_request(name, completed))
 
         self.loop.call_soon_threadsafe(start)
 
-    async def product(self, url: str) -> list[ProductCard]:
-        return await import_product(url)
+    async def procurement_matches(
+        self, specs: tuple[tuple[int, PurchaseSpec], ...], cards: tuple[ProductCard, ...],
+    ) -> tuple[tuple[int, Comparison], ...]:
+        limit = asyncio.Semaphore(2)
+
+        async def compare(index: int, spec: PurchaseSpec) -> tuple[int, Comparison]:
+            async with limit:
+                return index, await find_comparisons(self.db, spec, cards)
+
+        return tuple(await asyncio.gather(*(compare(index, spec) for index, spec in specs)))
 
     async def check(self) -> None:
         if self.running or self.closing:
