@@ -197,3 +197,74 @@ jobs:
           gh release upload "$tag" Setup-Windows-x64.exe ./*.deb SHA256SUMS.txt \
             verification-report.md verification-logs.zip --clobber
           gh release edit "$tag" --draft=false --verify-tag
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: readme-main
+          fetch-depth: 0
+      - name: Update the direct download links on main
+        working-directory: readme-main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          git merge-base --is-ancestor "$RB_RELEASE_COMMIT" HEAD
+          evidence=$(mktemp -d)
+          gh api "repos/$GH_REPO/releases/tags/$RB_RELEASE_TAG" > "$evidence/release.json"
+          gh release download "$RB_RELEASE_TAG" --pattern SHA256SUMS.txt --pattern verification-report.md --dir "$evidence"
+          python3 - "$evidence" <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          evidence = Path(sys.argv[1])
+          version = os.environ["RB_RELEASE_VERSION"]
+          tag = os.environ["RB_RELEASE_TAG"]
+          repo = os.environ["GH_REPO"]
+          response = json.loads((evidence / "release.json").read_text())
+          assert response["tag_name"] == tag and response["published_at"]
+          assert not response["draft"] and not response["prerelease"]
+          assets = {asset["name"]: asset for asset in response["assets"]}
+          installers = {"Setup-Windows-x64.exe", *(f"rb-tender-monitor_{version}_{arch}.deb" for arch in ("amd64", "arm64"))}
+          attachments = {"SHA256SUMS.txt", "verification-report.md", "verification-logs.zip"}
+          assert set(assets) == installers | attachments
+          for name, asset in assets.items():
+              assert asset["state"] == "uploaded" and asset["size"] > 0
+              assert asset["browser_download_url"] == f"https://github.com/{repo}/releases/download/{tag}/{name}"
+              assert re.fullmatch(r"sha256:[0-9a-f]{64}", asset["digest"])
+          checksums = {name: digest for digest, name in (
+              line.split(maxsplit=1) for line in (evidence / "SHA256SUMS.txt").read_text().splitlines()
+          )}
+          assert set(checksums) == installers
+          assert all(assets[name]["digest"] == "sha256:" + checksums[name] for name in installers)
+          for name in ("SHA256SUMS.txt", "verification-report.md"):
+              digest = hashlib.sha256((evidence / name).read_bytes()).hexdigest()
+              assert assets[name]["digest"] == "sha256:" + digest
+          assert os.environ["RB_RELEASE_COMMIT"] in (evidence / "verification-report.md").read_text(encoding="utf-8")
+
+          readme = Path("README.md")
+          original = readme.read_text(encoding="utf-8")
+          if all(asset["browser_download_url"] in original for asset in assets.values()):
+              raise SystemExit(0)
+          assert f"releases/download/{tag}/" not in original
+          old_url = f"https://github.com/{repo}/releases/download/v1.3.0/"
+          assert original.count(old_url) == 6
+          updated = original.replace("1.3.0", version).replace(
+              f"Установщики релиза {tag} включают подготовку технического задания по ссылке на товар.",
+              f"Установщики релиза {tag} включают подготовку закупки по нескольким ссылкам.",
+          ).replace(f"например `{tag}`", "например `v1.3.2`")
+          assert all(asset["browser_download_url"] in updated for asset in assets.values())
+          readme.write_text(updated, encoding="utf-8")
+          PY
+          if git diff --quiet -- README.md; then
+            exit 0
+          fi
+          git diff --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- README.md
+          git commit -m 'Link verified v1.3.1 installers in README'
+          git push origin HEAD:refs/heads/main
