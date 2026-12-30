@@ -24,6 +24,7 @@ from app.core.market import (
 )
 from app.core.monitor_service import TenderMonitorService
 from app.core.portfolio import FollowUp, PortfolioEntry
+from app.core.product_card import ProductCard, import_product
 from app.core.scheduler import MonitorScheduler
 from app.core.text import norm
 from app.database import repository as repo
@@ -59,7 +60,7 @@ class Backend(QThread):
         self.loop = asyncio.get_running_loop()
         self.stop = asyncio.Event()
         self.tasks: set[asyncio.Task[Any]] = set()
-        self.market_search: asyncio.Task[Any] | None = None
+        self.cancellable: dict[str, asyncio.Task[Any]] = {}
         self.idle = asyncio.Event()
         self.idle.set()
         self.running = False
@@ -86,21 +87,28 @@ class Backend(QThread):
         self.loop.call_soon_threadsafe(self.stop_worker)
 
     def stop_worker(self) -> None:
-        self.cancel_market_search()
+        for task in self.cancellable.values():
+            task.cancel()
         self.stop.set()
 
     def cancel_market(self) -> None:
-        self.loop.call_soon_threadsafe(self.cancel_market_search)
+        self.cancel_request("market")
 
-    def cancel_market_search(self) -> None:
-        if self.market_search is not None:
-            self.market_search.cancel()
+    def cancel_product(self) -> None:
+        self.cancel_request("product")
 
-    def finish_market_search(self, task: asyncio.Task[Any]) -> None:
-        if self.market_search is task:
-            self.market_search = None
+    def cancel_request(self, name: str) -> None:
+        def cancel() -> None:
+            if task := self.cancellable.get(name):
+                task.cancel()
+
+        self.loop.call_soon_threadsafe(cancel)
+
+    def finish_request(self, name: str, task: asyncio.Task[Any]) -> None:
+        if self.cancellable.get(name) is task:
+            del self.cancellable[name]
         if task.cancelled() and not self.closing:
-            self.completed.emit("market", (None, "Поиск отменён"))
+            self.completed.emit(name, (None, "Поиск отменён") if name == "market" else [])
 
     def submit(
         self, name: str, action: Callable[..., Coroutine[Any, Any, Any]], *args: Any
@@ -122,11 +130,14 @@ class Backend(QThread):
             task = self.loop.create_task(execute())
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
-            if name == "market":
-                self.market_search = task
-                task.add_done_callback(self.finish_market_search)
+            if name in ("market", "product"):
+                self.cancellable[name] = task
+                task.add_done_callback(lambda completed: self.finish_request(name, completed))
 
         self.loop.call_soon_threadsafe(start)
+
+    async def product(self, url: str) -> list[ProductCard]:
+        return await import_product(url)
 
     async def check(self) -> None:
         if self.running or self.closing:

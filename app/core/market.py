@@ -26,11 +26,12 @@ from app.parsers.base import BaseTenderParser, ParsedTender
 from app.parsers.gias_parser import GiasParser
 from app.parsers.goszakupki_parser import GoszakupkiParser
 
-MarketKind = Literal["budget", "contract", "quote", "document"]
+MarketKind = Literal["budget", "contract", "quote", "document", "listing"]
 KINDS = {
     "budget": "Объявленная стоимость",
     "contract": "Цена договора",
     "quote": "Коммерческое предложение",
+    "listing": "Цена из каталога",
     "document": "Документ",
 }
 MarketView = Literal["all", "prices", "agreements", "documents", "protocols", "comparable"]
@@ -67,7 +68,7 @@ class MarketSource(Input):
     lot: str = ""
     okrb: str = ""
     on_date: date | None = None
-    date_basis: Literal["notice", "record"] | None = None
+    date_basis: Literal["notice", "record", "observed"] | None = None
     amount: Money | None = None
     quantity: Quantity | None = None
     unit: str = ""
@@ -99,6 +100,8 @@ class MarketSource(Input):
             return "Публикация карточки"
         if self.date_basis == "record":
             return "Указана для источника"
+        if self.date_basis == "observed":
+            return "Дата просмотра карточки"
         return "Основание даты не указано"
 
     @property

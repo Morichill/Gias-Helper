@@ -43,6 +43,7 @@ from app.core.market import (
 
 from .files import atomic_write
 from .market_draft import DraftStore, MarketDraft
+from .purchase_spec import PurchaseSpecPage
 
 
 def source_table() -> QTableWidget:
@@ -120,6 +121,9 @@ class MarketPage(QWidget):
         self.visible_results: list[MarketSource] = []
         self.sources: list[MarketSource] = []
         layout = QVBoxLayout(self)
+        search_panel = QWidget()
+        search_layout = QVBoxLayout(search_panel)
+        search_layout.setContentsMargins(0, 0, 0, 0)
         searchbar = QHBoxLayout()
         self.query = QLineEdit(
             placeholderText="Название товара, номер закупки, заказчик или код ОКРБ"
@@ -133,19 +137,20 @@ class MarketPage(QWidget):
         searchbar.addWidget(self.local)
         searchbar.addWidget(self.online)
         searchbar.addWidget(self.cancel)
-        layout.addLayout(searchbar)
+        search_layout.addLayout(searchbar)
         self.query.returnPressed.connect(self.local.click)
         self.local.clicked.connect(lambda: self.search(False))
         self.online.clicked.connect(lambda: self.search(True))
         self.cancel.clicked.connect(self.cancel_search)
         self.content_search = QCheckBox("Искать в тексте архивных документов")
         self.content_search.setToolTip("Использует распознанный текст из локального архива.")
-        layout.addWidget(self.content_search)
+        search_layout.addWidget(self.content_search)
         self.status = QLabel(
             "Введите запрос или откройте исследование из карточки закупки.", wordWrap=True
         )
         self.status.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.status)
+        search_layout.addWidget(self.status)
+        layout.addWidget(search_panel)
         self.views = QTabWidget()
         layout.addWidget(self.views, 1)
 
@@ -249,7 +254,25 @@ class MarketPage(QWidget):
         self.control(files, "Таблица CSV", self.export_csv)
         study_layout.addLayout(files)
         self.views.addTab(study_page, "Подборка и расчёт")
+        spec_path = draft_path.with_name("purchase-spec.json") if draft_path is not None else None
+        self.spec = PurchaseSpecPage(spec_path)
+        self.spec.price_added.connect(self.add_catalog_price)
+        self.spec.archive_requested.connect(self.search_from_spec)
+        self.views.addTab(self.spec, "Задание по ссылке")
+        self.views.currentChanged.connect(lambda _: search_panel.setVisible(self.views.currentWidget() is not self.spec))
         self.render_estimates()
+
+    def add_catalog_price(self, source: MarketSource) -> None:
+        if self.append_sources([source]):
+            self.views.setCurrentIndex(1)
+            self.status.setText("Цена каталога в подборке. Сверьте условия, затем добавьте её в расчёт.")
+
+    def search_from_spec(self, subject: str) -> None:
+        if self.query.isEnabled():
+            self.query.setText(subject)
+            self.search(False)
+        else:
+            self.views.setCurrentIndex(0)
 
     def restore_draft(self) -> None:
         if self.drafts is None:

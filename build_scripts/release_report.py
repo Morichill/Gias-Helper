@@ -28,7 +28,7 @@ def require_passed(report: dict[str, Any], fields: tuple[str, ...], platform: st
 
 
 def verify_runtime(report: dict[str, Any], platform: str) -> str:
-    for field in ("frozen", "seller", "buyer", "portfolio"):
+    for field in ("frozen", "seller", "buyer", "portfolio", "purchase_spec"):
         require(report.get(field) is True, f"{platform} did not verify {field}")
     chromium = report.get("chromium")
     if not isinstance(chromium, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", chromium):
@@ -60,8 +60,8 @@ def main() -> None:
         "",
         f"Коммит `{os.environ['GITHUB_SHA']}`. [Прогон GitHub Actions]({run_url}).",
         "",
-        "| Среда проверки | Установщик | Запуск | Chromium | OCR | Удаление |",
-        "|---|---|---|---|---|---|",
+        "| Среда проверки | Установщик | Запуск | Chromium | OCR | ТЗ в DOCX | Удаление |",
+        "|---|---|---|---|---|---|---|",
     ]
     evidence = {}
     windows_hashes = []
@@ -79,7 +79,7 @@ def main() -> None:
         evidence[platform] = folder
         execution = "x86-64" if arch == "x64" else "ARM64, эмуляция x64"
         lines.append(
-            f"| {report['system']} ({execution}) | Setup-Windows-x64.exe | С ярлыка | {chromium} | Да | Да |"
+            f"| {report['system']} ({execution}) | Setup-Windows-x64.exe | С ярлыка | {chromium} | Да | Да | Да |"
         )
     require(len(set(windows_hashes)) == 1, "Windows runners tested different installers")
     checksums = [stage_installer(
@@ -99,7 +99,7 @@ def main() -> None:
         # Use download names that GitHub preserves for prereleases and build metadata.
         name = package.name.replace("~", "-").replace("+", ".")
         checksums.append(stage_installer(package, args.output, name, expected_hash))
-        lines.append(f"| Ubuntu 24.04 ({label}) | {name} | Из меню | {chromium} | Да | Да |")
+        lines.append(f"| Ubuntu 24.04 ({label}) | {name} | Из меню | {chromium} | Да | Да | Да |")
         evidence[platform] = folder
 
     lines.extend((

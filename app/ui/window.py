@@ -274,6 +274,10 @@ class Window(QMainWindow):
             )
         )
         self.market.cancel_requested.connect(self.worker.cancel_market)
+        self.market.spec.import_requested.connect(
+            lambda url: self.worker.submit("product", self.worker.product, url)
+        )
+        self.market.spec.cancel_requested.connect(self.worker.cancel_product)
         self.market.archive_requested.connect(lambda reference: self.worker.submit(
             "market-file", self.worker.open_market_file, reference,
         ))
@@ -531,6 +535,7 @@ class Window(QMainWindow):
             self.worker.shutdown()
             return
         self.market.restore_draft()
+        self.market.spec.restore_draft()
         self.market.setEnabled(True)
         self.tabs.setEnabled(True)
         self.run_button.setEnabled(True)
@@ -909,6 +914,8 @@ class Window(QMainWindow):
         if name == "market":
             results, message = data
             self.market.show_results(self.market.results if results is None else results, message)
+        elif name == "product" and not self.exiting:
+            self.market.spec.show_products(data)
         elif name == "market-file":
             if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(data))):
                 QMessageBox.warning(self, "Не удалось открыть файл", str(data))
@@ -985,6 +992,10 @@ class Window(QMainWindow):
     def failure(self, name: str, message: str) -> None:
         if name == "market":
             self.market.show_results(self.market.results, message)
+        if name == "product":
+            self.market.spec.import_failed(message)
+            self.statusBar().showMessage(message)
+            return
         self.append_log(f"Ошибка · {message}")
         self.statusBar().showMessage(message)
         if name == "settings":
@@ -1068,6 +1079,8 @@ class Window(QMainWindow):
             return
         if self.market.draft_timer.isActive():
             self.market.flush_draft()
+        if self.market.spec.timer.isActive():
+            self.market.spec.flush_draft()
         self.exiting = True
         self.tabs.setEnabled(False)
         self.run_button.setEnabled(False)
