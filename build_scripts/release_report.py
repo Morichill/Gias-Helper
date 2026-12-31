@@ -65,7 +65,11 @@ def main() -> None:
     ]
     evidence = {}
     windows_hashes = []
-    for arch in ("x64", "arm64"):
+    for arch, execution in (
+        ("x64", "x86-64"),
+        ("arm64", "ARM64, эмуляция x64"),
+        ("clean", "x86-64, чистая ВМ без системного Python"),
+    ):
         platform = f"windows-{arch}"
         folder = args.artifacts / f"{platform}-verification"
         report = load_json(folder / "verification.json")
@@ -77,9 +81,26 @@ def main() -> None:
         chromium = verify_runtime(report["runtime"], platform)
         windows_hashes.append(report["installer_sha256"])
         evidence[platform] = folder
-        execution = "x86-64" if arch == "x64" else "ARM64, эмуляция x64"
+        system = report["system"]
+        if arch == "clean":
+            preflight = load_json(folder / "preflight.json")
+            require(
+                "Windows 11" in system and system == preflight.get("system")
+                and preflight.get("architecture") == "x86-64"
+                and report.get("python_preflight_clear") is True
+                and preflight.get("python_store_count") == 0
+                and preflight.get("python_files_count") == 0,
+                "Clean Windows 11 x86-64 without Python was not verified",
+            )
+            build = preflight.get("build", "")
+            require(re.fullmatch(r"[0-9]+\.[0-9]+", build), "Clean Windows build was not reported")
+            require(build.startswith(report["windows_version"].rsplit(".", 1)[-1] + "."), "Windows build mismatch")
+            require(preflight.get("installer_sha256") == windows_hashes[-1], "Clean Windows installer hash mismatch")
+            for name in ("install.log", "uninstall.log"):
+                require((folder / name).stat().st_size > 0, f"Clean Windows evidence is missing: {name}")
+            system = f"{system}, сборка {build}"
         lines.append(
-            f"| {report['system']} ({execution}) | Setup-Windows-x64.exe | С ярлыка | {chromium} | Да | Да | Да |"
+            f"| {system} ({execution}) | Setup-Windows-x64.exe | С ярлыка | {chromium} | Да | Да | Да |"
         )
     require(len(set(windows_hashes)) == 1, "Windows runners tested different installers")
     checksums = [stage_installer(
@@ -105,10 +126,13 @@ def main() -> None:
     lines.extend((
         "",
         "Все установщики прошли установку, запуск и удаление. "
-        "Проверки Windows выполнялись на раннерах GitHub Actions с системным Python, исключённым из PATH теста.",
+        "Дополнительная проверка Windows 11 x86-64 выполнена в новой виртуальной машине. "
+        "До установки проверено отсутствие системного Python, а после удаления — отсутствие программы, "
+        "ярлыков и записи установки.",
         "",
         "Контрольные суммы установщиков доступны в `SHA256SUMS.txt`, "
-        "а результаты и журналы четырёх проверок — в `verification-logs.zip`.",
+        "а результаты пяти проверок — в `verification-logs.zip`. "
+        "Протокол и журналы чистой Windows 11 находятся в каталоге `windows-clean/` архива.",
     ))
     (args.output / "verification-report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (args.output / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n", encoding="ascii")
