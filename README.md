@@ -16,7 +16,9 @@
 | Ubuntu 24.04 | x86‑64 | [rb-tender-monitor_1.3.1_amd64.deb](https://github.com/Morichill/Gias-Helper/releases/download/v1.3.1/rb-tender-monitor_1.3.1_amd64.deb) |
 | Ubuntu 24.04 | ARM64 | [rb-tender-monitor_1.3.1_arm64.deb](https://github.com/Morichill/Gias-Helper/releases/download/v1.3.1/rb-tender-monitor_1.3.1_arm64.deb) |
 
-[Страница релиза](https://github.com/Morichill/Gias-Helper/releases/tag/v1.3.1) · [SHA-256](https://github.com/Morichill/Gias-Helper/releases/download/v1.3.1/SHA256SUMS.txt) · [Отчёт проверки](https://github.com/Morichill/Gias-Helper/releases/download/v1.3.1/verification-report.md) · [Журналы проверки](https://github.com/Morichill/Gias-Helper/releases/download/v1.3.1/verification-logs.zip)
+[Страница релиза](https://github.com/Morichill/Gias-Helper/releases/tag/v1.3.1) · [SHA-256](https://github.com/Morichill/Gias-Helper/releases/download/v1.3.1/SHA256SUMS.txt) · [Журналы GitHub Actions](https://github.com/Morichill/Gias-Helper/releases/download/v1.3.1/verification-logs.zip)
+
+**Проверка Windows.** Опубликованный установщик v1.3.1 проверен на чистой Windows 11 Enterprise LTSC x86‑64 (сборка 26100.1742) без системного Python. Прошли установка, запуск с ярлыка на рабочем столе, проверка встроенного Chromium и удаление. [Обновлённый отчёт релиза](https://github.com/Morichill/Gias-Helper/releases/download/v1.3.1/verification-report.md) · [Журналы проверки на чистой Windows 11](https://github.com/Morichill/Gias-Helper/releases/download/v1.3.1/verification-windows11-x64-clean.zip)
 
 Установщики включают Python, Qt и Chromium Headless Shell. Для мониторинга порталов требуется интернет. Windows-версия включает Tesseract и 7-Zip, пакет Ubuntu устанавливает системные зависимости через `apt`.
 
