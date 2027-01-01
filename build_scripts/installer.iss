@@ -5,7 +5,7 @@
   #error Output must point to the installer directory
 #endif
 #ifndef AppBuildVersion
-  #define AppBuildVersion "1.3.1"
+  #define AppBuildVersion "1.3.2"
 #endif
 
 [Setup]

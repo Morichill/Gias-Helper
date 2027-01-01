@@ -31,6 +31,8 @@ a = Analysis(
     binaries=qt_plugins,
     datas=datas,
     hiddenimports=hiddenimports,
+    # python-docx opens templates through ../templates, so docx/parts must exist on disk.
+    module_collection_mode={"docx.parts": "pyc"},
     excludes=["numpy", "PyQt5", "PyQt6", "tkinter", "IPython"],
 )
 exe = EXE(
