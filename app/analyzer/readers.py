@@ -10,15 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import docx
-import openpyxl
 import rarfile
-from docx.table import Table
-from docx.text.paragraph import Paragraph
-from pypdf import PdfReader
 
 from .models import Block, Source
-from .ocr import recognize
+from .ocr import recognize, recognize_image
 
 MIB = 1024**2
 MAX_FILE = 64 * MIB
@@ -85,6 +80,9 @@ def office_limit(data: bytes) -> None:
 
 
 def _word(container: Any, prefix: str = "") -> Iterator[Block]:
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
     p = table = 0
     for element in container.iter_inner_content():
         if isinstance(element, Paragraph):
@@ -112,6 +110,8 @@ def _word(container: Any, prefix: str = "") -> Iterator[Block]:
 
 
 def word(data: bytes) -> Iterator[Block]:
+    import docx
+
     office_limit(data)
     document = docx.Document(io.BytesIO(data))
     yield from _word(document)
@@ -122,6 +122,8 @@ def word(data: bytes) -> Iterator[Block]:
 
 
 def excel(data: bytes) -> Iterator[Block]:
+    import openpyxl
+
     office_limit(data)
     book = openpyxl.load_workbook(
         io.BytesIO(data), read_only=True, data_only=True, keep_links=False
@@ -146,6 +148,8 @@ def excel(data: bytes) -> Iterator[Block]:
 
 
 def pdf(data: bytes, source: Source, ocr: bool) -> Iterator[Block]:
+    from pypdf import PdfReader
+
     reader = PdfReader(io.BytesIO(data))
     if reader.is_encrypted and not reader.decrypt(""):
         raise ValueError("PDF защищён паролем")
@@ -190,9 +194,34 @@ def rar_backend() -> None:
             setattr(rarfile, attr, str(exe))
 
 
+def local_text(data: bytes, ext: str) -> Iterator[Block]:
+    """Читаем сохранённые публикации без выполнения кода и загрузки ресурсов."""
+    if len(data) > 4 * MIB:
+        raise ValueError("Публикация превышает 4 МиБ")
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp1251")
+    if ext != ".txt":
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(text, "html.parser")
+        for node in soup.select("script,style,noscript,nav"):
+            node.decompose()
+        for link in soup.select("a[href]"):
+            href = str(link["href"])
+            if re.match(r"https?://(?:www\.)?goszakupki\.by/", href, re.I):
+                link.append(" " + href + " ")
+        text = "\n".join(tag.get_text(" ", strip=True) for tag in soup.select("h1,h2,h3,p,li,tr"))
+    for i, line in enumerate(text.splitlines(), 1):
+        if line.strip():
+            yield Block(text=line.strip(), location=f"абз. {i}")
+
+
 class Reader:
-    def __init__(self, ocr: bool = True) -> None:
+    def __init__(self, ocr: bool = True, *, publications: bool = False) -> None:
         self.ocr = ocr
+        self.publications = publications
         self.bytes_left = MAX_TOTAL
         self.files_left = MAX_FILES
         self.chars_left = MAX_CHARS
@@ -254,6 +283,15 @@ class Reader:
                     blocks = excel(data)
                 elif ext == ".pdf":
                     blocks = pdf(data, source, self.ocr)
+                elif self.publications and ext in {".txt", ".htm", ".html"}:
+                    blocks = local_text(data, ext)
+                elif self.publications and ext in {".png", ".jpg", ".jpeg"}:
+                    if not self.ocr:
+                        raise ValueError("Для скана включите распознавание текста")
+                    text = recognize_image(data)
+                    if not text.strip():
+                        raise ValueError("Не удалось распознать текст скана")
+                    blocks = iter([Block(text=text, location="скан", ocr=True)])
                 else:
                     raise ValueError(f"Формат {ext} не поддерживается")
                 for block in blocks:

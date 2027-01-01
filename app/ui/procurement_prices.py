@@ -3,18 +3,20 @@
 
 from html import escape
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from PySide6.QtCore import QSignalBlocker, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -24,14 +26,16 @@ from PySide6.QtWidgets import (
 from app.core.market import KINDS, MarketSource
 from app.core.procurement import (
     MAX_OFFERS,
+    PRICE_METHODS,
     PriceEvidence,
     ProcurementLine,
     calculate_line,
     evidence_key,
     evidence_status,
+    evidence_verdicts,
     merge_evidence,
 )
-from app.core.procurement_report import price_text
+from app.core.procurement_report import display_unit_price, price_text
 from app.core.purchase_spec import QUANTITY, PurchaseSpec
 from app.database.schemas import Money
 
@@ -43,6 +47,7 @@ MONEY = TypeAdapter(Money)
 class PriceReviewPage(QWidget):
     changed = Signal()
     search_requested = Signal()
+    archive_requested = Signal(object)
 
     def __init__(self) -> None:
         super().__init__()
@@ -52,12 +57,13 @@ class PriceReviewPage(QWidget):
         controls = QHBoxLayout()
         action(controls, "Подобрать аналоги", self.search_requested.emit, primary=True)
         action(controls, "Добавить цену", lambda: self.review(None))
-        action(controls, "Уточнить", self.review_current)
-        action(controls, "Источник", self.visit)
+        self.edit_button = action(controls, "Уточнить", self.review_current)
+        self.link_button = action(controls, "Источник", self.visit)
+        self.delete_button = action(controls, "Удалить", self.remove_current)
         controls.addStretch()
         root.addLayout(controls)
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(("В расчёт", "Источник", "Сумма", "За объём", "Сопоставимость"))
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(("В расчёт", "Источник", "Сумма", "За объём", "За ед., BYN", "Проверка"))
         self.table.setAccessibleName("Источники цены выбранной позиции")
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().hide()
@@ -67,60 +73,155 @@ class PriceReviewPage(QWidget):
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for column, width in ((2, 110), (3, 110), (4, 192)):
+        for column, width in ((2, 108), (3, 92), (4, 110), (5, 162)):
             self.table.setColumnWidth(column, width)
         self.table.itemChanged.connect(self.toggle)
+        self.table.currentCellChanged.connect(self.update_buttons)
         self.table.cellDoubleClicked.connect(lambda _row, _column: self.review_current())
         root.addWidget(self.table, 1)
-        self.basis = line_edit("Условия сопоставимости, налоги и доставка", 1600)
+        info = QHBoxLayout()
+        self.description = QLabel(textFormat=Qt.TextFormat.PlainText, wordWrap=True)
+        self.description.setObjectName("muted")
+        self.description.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        info.addWidget(self.description, 1)
+        self.archive_button = action(info, "Архивная копия", self.open_archive)
+        root.addLayout(info)
+        calculation = QHBoxLayout()
+        self.method = QComboBox()
+        self.method.setAccessibleName("Метод расчёта цены")
+        for key, name in PRICE_METHODS.items():
+            self.method.addItem(name, key)
+        self.method.setToolTip(
+            "Средняя цена учитывает все значения поровну. Медиана берёт середину ряда "
+            "и меньше зависит от отдельных высоких и низких цен."
+        )
+        self.method.currentIndexChanged.connect(self.change_method)
+        calculation.addWidget(self.method)
+        self.basis = line_edit("Обоснование метода, налоги и доставка", 1600)
         self.basis.textChanged.connect(lambda _: self.changed.emit())
-        root.addWidget(self.basis)
+        calculation.addWidget(self.basis, 1)
+        root.addLayout(calculation)
         self.total = QLabel(wordWrap=True, textFormat=Qt.TextFormat.PlainText)
         root.addWidget(self.total)
 
     def present(self, line: ProcurementLine) -> None:
         self.spec = line.spec
         self.evidence = line.evidence
-        with QSignalBlocker(self.basis):
+        with QSignalBlocker(self.basis), QSignalBlocker(self.method):
             self.basis.setText(line.basis)
+            self.basis.setCursorPosition(0)
+            self.method.setCurrentIndex(self.method.findData(line.method))
         self.render_prices()
 
     def current(self, spec: PurchaseSpec) -> ProcurementLine:
-        return ProcurementLine(spec=spec, evidence=self.evidence, basis=self.basis.text())
+        return ProcurementLine(
+            spec=spec, evidence=self.evidence, basis=self.basis.text(), method=self.method.currentData(),
+        )
+
+    def change_method(self) -> None:
+        self.render_prices()
+        self.changed.emit()
+
+    def update_buttons(self) -> None:
+        row = self.table.currentRow()
+        selected = 0 <= row < len(self.evidence)
+        source = self.evidence[row].source if selected else None
+        self.edit_button.setEnabled(source is not None and source.kind != "document")
+        self.delete_button.setEnabled(selected)
+        self.link_button.setEnabled(bool(source and source.url))
+        self.archive_button.setVisible(bool(source and source.archive))
+        self.description.setVisible(selected)
+        if source:
+            info = " · ".join(filter(None, (
+                KINDS[source.kind], f"Лот {source.lot}" if source.lot else "",
+                f"{source.on_date:%d.%m.%Y} ({source.date_description.lower()})" if source.on_date else "",
+                source.excerpt or self.evidence[row].details,
+                f"До {until:%d.%m.%Y}" if (until := self.evidence[row].valid_until) else "",
+                source.terms,
+            )))
+            self.description.setText(info[:155] + ("…" if len(info) > 155 else ""))
+            self.description.setToolTip(f"<qt>{escape(info)}</qt>")
+
+    def open_archive(self) -> None:
+        row = self.table.currentRow()
+        if 0 <= row < len(self.evidence) and (ref := self.evidence[row].source.archive):
+            self.archive_requested.emit(ref)
+
+    def remove_current(self) -> None:
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        if QMessageBox.question(
+            self, "Удаление цены", "Удалить выбранный источник из этой позиции?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes:
+            self.evidence = self.evidence[:row] + self.evidence[row + 1:]
+            self.render_prices()
+            self.changed.emit()
 
     def render_prices(self) -> None:
         row = self.table.currentRow()
+        line = self.current(self.spec)
+        verdicts = evidence_verdicts(line)
         with QSignalBlocker(self.table):
             self.table.setRowCount(len(self.evidence))
             for index, item in enumerate(self.evidence):
                 source = item.source
                 mark = QTableWidgetItem()
-                mark.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
-                mark.setCheckState(Qt.CheckState.Checked if source.included else Qt.CheckState.Unchecked)
+                flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                if source.kind == "document" or verdicts[index] in ("Запрос изменён", "Срок истёк"):
+                    mark.setFlags(flags)
+                    mark.setText("—")
+                else:
+                    mark.setFlags(flags | Qt.ItemFlag.ItemIsUserCheckable)
+                    mark.setCheckState(Qt.CheckState.Checked if source.included else Qt.CheckState.Unchecked)
                 self.table.setItem(index, 0, mark)
+                origin = source.origin
+                if len(origin) > 46:
+                    origin = origin[:45] + "…"
+                caption = (
+                    f"{source.title}\n{origin}" if source.kind == "document" else f"{origin}\n{source.title}"
+                )
+                pack = "—" if source.kind == "document" else "Уточнить"
+                if source.quantity is not None:
+                    pack = f"{source.quantity.normalize():f} {source.unit}"
                 for column, value in enumerate((
-                    f"{source.title}\n{source.origin}",
+                    caption,
                     f"{price_text(source.amount)} {source.currency}" if source.amount is not None else "—",
-                    f"{source.quantity.normalize():f} {source.unit}" if source.quantity is not None else "Уточнить",
-                    evidence_status(source, self.spec.unit),
+                    pack,
+                    display_unit_price(source.unit_price) if source.unit_price is not None else "—",
+                    verdicts[index],
                 ), 1):
-                    self.table.setItem(index, column, QTableWidgetItem(value))
-                self.table.setRowHeight(index, 44)
+                    cell = QTableWidgetItem(value)
+                    cell.setToolTip(f"<qt>{escape(value)}</qt>")
+                    if column in (2, 3, 4):
+                        cell.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    self.table.setItem(index, column, cell)
+                self.table.setRowHeight(index, 50)
                 description = self.table.item(index, 1)
                 assert description is not None
                 description.setData(Qt.ItemDataRole.AccessibleDescriptionRole, item.details)
-                description.setToolTip(f"<qt>{escape(KINDS[source.kind])} · {escape(item.details)}</qt>")
-            if 0 <= row < len(self.evidence):
-                self.table.selectRow(row)
+                description.setToolTip(
+                    f"<qt>{escape(source.title)}<br>{escape(source.origin)}<br>"
+                    f"{escape(KINDS[source.kind])} · {escape(item.details)}</qt>"
+                )
+            if self.evidence:
+                self.table.setCurrentCell(max(0, min(row, len(self.evidence) - 1)), 1)
+        self.update_buttons()
         try:
-            result = calculate_line(self.current(self.spec))
-        except ValueError:
-            self.total.setText("Для расчёта подтвердите цену, объём и единицу источника в BYN.")
+            result = calculate_line(line)
+        except ValueError as exc:
+            self.total.setText(str(exc))
         else:
+            accepted = [price for _, price in result.accepted]
+            spread = ""
+            if len(accepted) > 1:
+                low, high = map(display_unit_price, (min(accepted), max(accepted)))
+                spread = f" · Диапазон {low}–{high}"
             self.total.setText(
-                f"Принято цен — {len(result.accepted)} · "
-                f"{price_text(result.unit_price, 6)} BYN за {self.spec.unit} · "
-                f"Предельная стоимость позиции — {price_text(result.total)} BYN"
+                f"Принято цен — {len(accepted)}{spread} · "
+                f"{display_unit_price(result.unit_price)} BYN за {self.spec.unit} · "
+                f"Стоимость позиции — {price_text(result.total)} BYN"
             )
 
     def toggle(self, item: QTableWidgetItem) -> None:
@@ -144,8 +245,15 @@ class PriceReviewPage(QWidget):
         self.changed.emit()
 
     def review_current(self) -> None:
-        if self.table.currentRow() >= 0:
-            self.review(self.table.currentRow())
+        row = self.table.currentRow()
+        if 0 <= row < len(self.evidence):
+            source = self.evidence[row].source
+            if source.kind != "document":
+                self.review(row)
+            elif source.archive:
+                self.open_archive()
+            else:
+                self.visit()
 
     def visit(self) -> None:
         row = self.table.currentRow()
@@ -158,6 +266,20 @@ class PriceReviewPage(QWidget):
             return
         entry = self.evidence[index] if index is not None else None
         source = entry.source if entry else None
+        if entry and entry.discovery == "response":
+            details = [entry.source.origin, entry.source.title, entry.details]
+            if entry.source.on_date:
+                details.append(f"Дата предложения — {entry.source.on_date:%d.%m.%Y}")
+            if entry.valid_until:
+                details.append(f"Действительно до {entry.valid_until:%d.%m.%Y}")
+            details.extend([entry.source.terms, "Для изменения загрузите исправленный ответ поставщика."])
+            notice = QMessageBox(self)
+            notice.setWindowTitle("Условия поставщика")
+            notice.setTextFormat(Qt.TextFormat.PlainText)
+            notice.setText("\n".join(filter(None, details)))
+            notice.exec()
+            notice.deleteLater()
+            return
         dialog = QDialog(self)
         dialog.setWindowTitle("Условия сравнения цены")
         layout = QFormLayout(dialog)
@@ -192,6 +314,9 @@ class PriceReviewPage(QWidget):
         while dialog.exec() == QDialog.DialogCode.Accepted:
             try:
                 updated = self.review_values(source, title, origin, url, amount, currency, count, unit, terms, include)
+            except ValidationError:
+                problem.setText("Проверьте название, источник, адрес, сумму и количество.")
+                continue
             except ValueError as exc:
                 problem.setText(str(exc))
                 continue
@@ -207,6 +332,7 @@ class PriceReviewPage(QWidget):
             if index is None:
                 self.evidence = merge_evidence(self.evidence, (value,))
                 self.render_prices()
+                self.table.setCurrentCell(len(self.evidence) - 1, 1)
                 self.changed.emit()
             else:
                 self.replace(index, value)

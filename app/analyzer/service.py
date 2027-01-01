@@ -26,7 +26,7 @@ from .report import export
 VERSION = "3.0"
 
 
-def _documents(row: Tender) -> list[InputFile]:
+def tender_documents(row: Tender) -> list[InputFile]:
     result = []
     for doc in row.documents:
         location = Path(doc.local_path or doc.filename)
@@ -46,7 +46,7 @@ def _documents(row: Tender) -> list[InputFile]:
 def _local(
     row: Tender, profiles: list[SearchProfile], settings: Settings
 ) -> tuple[Report, list[Source]]:
-    sources = Reader(settings.ocr_enabled).load(_documents(row))
+    sources = Reader(settings.ocr_enabled).load(tender_documents(row))
     keywords = [k for p in profiles for k in p.keywords]
     lows = [p.min_budget for p in profiles if p.min_budget is not None]
     highs = [p.max_budget for p in profiles if p.max_budget is not None]

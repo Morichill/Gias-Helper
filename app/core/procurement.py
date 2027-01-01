@@ -1,9 +1,14 @@
 """Позиции закупки, сопоставимые цены и обоснование расчёта."""
 
+import hashlib
+import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal, localcontext
 from fractions import Fraction
+from statistics import median
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -16,9 +21,12 @@ from app.core.product_http import product_url
 from app.core.purchase_spec import QUANTITY, PurchaseSpec, listing_source
 from app.core.text import norm
 from app.database.schemas import Input
+from app.database.types import utc_now
 
 MAX_LINES = 20
 MAX_OFFERS = 60
+PriceMethod = Literal["mean", "median"]
+PRICE_METHODS: dict[PriceMethod, str] = {"mean": "Средняя цена", "median": "Медиана"}
 UNITS = {"упаковка": "уп", "упак": "уп", "пачка": "уп", "пачек": "уп", "пачки": "уп",
          "комплект": "компл", "комплекта": "компл"}
 SPEC_ALIASES = {
@@ -33,13 +41,17 @@ SPEC_ALIASES = {
 class PriceEvidence(Input):
     source: MarketSource
     details: str = Field(default="", max_length=400)
-    discovery: Literal["manual", "catalog", "archive"] = "manual"
+    discovery: Literal["manual", "catalog", "archive", "study", "response"] = "manual"
+    valid_until: date | None = None
+    request_id: str = Field(default="", max_length=64)
+    response_id: str = Field(default="", max_length=64)
 
 
 class ProcurementLine(Input):
     spec: PurchaseSpec = Field(default_factory=PurchaseSpec)
     evidence: tuple[PriceEvidence, ...] = Field(default=(), max_length=MAX_OFFERS)
     basis: str = Field(default="", max_length=1600)
+    method: PriceMethod = "mean"
 
 
 class ProcurementDraft(Input):
@@ -79,6 +91,11 @@ def product_links(values: str) -> tuple[str, ...]:
 
 
 def evidence_key(source: MarketSource) -> str:
+    if source.kind == "document":
+        if source.archive:
+            ref = source.archive
+            return "\n".join(("document", ref.portal.value, ref.number, ref.file_id, ref.checksum))
+        return "\n".join(("document", link_key(source.url), norm(source.origin), norm(source.title)))
     if source.url:
         return "\n".join((link_key(source.url), source.lot, source.kind if source.lot else ""))
     return "\n".join((norm(source.origin), norm(source.title), source.lot))
@@ -119,11 +136,31 @@ def comparison_parameters(spec: PurchaseSpec) -> tuple[object, ...]:
     )
 
 
+def request_id(spec: PurchaseSpec) -> str:
+    """Версия условий, к которым относится ответ на запрос цены."""
+    try:
+        quantity = QUANTITY.validate_python(spec.quantity.replace(",", "."))
+        volume = format(quantity.normalize(), "f")
+    except ValueError:
+        volume = spec.quantity
+    basis = (comparison_parameters(spec), volume, norm(spec.okrb))
+    return hashlib.sha256(json.dumps(basis, ensure_ascii=False).encode()).hexdigest()
+
+
+def reply_issue(item: PriceEvidence, expected: str, today: date) -> str:
+    if item.discovery == "response":
+        if item.request_id != expected:
+            return "Запрос изменён"
+        if item.valid_until is not None and item.valid_until < today:
+            return "Срок истёк"
+    return ""
+
+
 def evidence_status(source: MarketSource, unit: str) -> str:
-    if not source.included:
-        return "Не выбран"
     if source.kind == "document":
         return "Документ без цены"
+    if not source.included:
+        return "Не выбран"
     if source.currency != "BYN":
         return "Валюта отлична от BYN"
     if not source.amount or not source.quantity or not comparable_unit(source.unit):
@@ -131,6 +168,23 @@ def evidence_status(source: MarketSource, unit: str) -> str:
     if not comparable_unit(unit) or comparable_unit(source.unit) != comparable_unit(unit):
         return "Единица отличается от позиции"
     return "В расчёте"
+
+
+def evidence_verdicts(line: ProcurementLine) -> tuple[str, ...]:
+    """Один и тот же источник учитывается только при первом подходящем вхождении."""
+    seen = set()
+    verdicts = []
+    expected = request_id(line.spec) if any(i.discovery == "response" for i in line.evidence) else ""
+    today = utc_now().astimezone(MINSK).date()
+    for item in line.evidence:
+        status = reply_issue(item, expected, today) or evidence_status(item.source, line.spec.unit)
+        if status == "В расчёте":
+            key = evidence_key(item.source)
+            if key in seen:
+                status = "Повтор источника"
+            seen.add(key)
+        verdicts.append(status)
+    return tuple(verdicts)
 
 
 @dataclass(frozen=True)
@@ -142,29 +196,59 @@ class PriceLine:
 
 
 def calculate_line(line: ProcurementLine) -> PriceLine:
-    quantity = QUANTITY.validate_python(line.spec.quantity.replace(",", "."))
+    try:
+        quantity = QUANTITY.validate_python(line.spec.quantity.replace(",", "."))
+    except ValueError as exc:
+        raise ValueError("Введите положительное количество с точностью до шести знаков.") from exc
     if quantity <= 0 or not comparable_unit(line.spec.unit):
         raise ValueError("Укажите положительное количество и единицу позиции.")
     accepted = []
-    seen = set()
-    for index, item in enumerate(line.evidence, 1):
-        source = item.source
-        key = evidence_key(source)
-        if key in seen or evidence_status(source, line.spec.unit) != "В расчёте":
+    for index, verdict in enumerate(evidence_verdicts(line), 1):
+        if verdict != "В расчёте":
             continue
+        source = line.evidence[index - 1].source
         assert source.amount is not None and source.quantity is not None
         accepted.append((index, Fraction(source.amount) / Fraction(source.quantity)))
-        seen.add(key)
     if not accepted:
         raise ValueError("Подтвердите хотя бы одну сопоставимую цену в BYN.")
-    mean = sum((price for _, price in accepted), Fraction()) / len(accepted)
-    cost = mean * Fraction(quantity)
+    values = [price for _, price in accepted]
+    reference = median(values) if line.method == "median" else sum(values, Fraction()) / len(values)
+    cost = reference * Fraction(quantity)
     cents = (cost.numerator * 200 + cost.denominator) // (2 * cost.denominator)
     with localcontext() as context:
         context.prec = 80
         prices = tuple((index, Decimal(price.numerator) / Decimal(price.denominator)) for index, price in accepted)
-        return PriceLine(quantity, Decimal(mean.numerator) / Decimal(mean.denominator),
+        return PriceLine(quantity, Decimal(reference.numerator) / Decimal(reference.denominator),
                          Decimal(cents).scaleb(-2), prices)
+
+
+def price_total(results: Iterable[PriceLine]) -> Decimal:
+    with localcontext() as context:
+        context.prec = 80
+        return sum((result.total for result in results), Decimal(0))
+
+
+@dataclass(frozen=True)
+class LineReview:
+    spec_issue: str
+    price_issue: str
+    result: PriceLine | None
+
+    @property
+    def ready(self) -> bool:
+        return not self.spec_issue and self.result is not None
+
+
+def review_line(line: ProcurementLine) -> LineReview:
+    spec_issue = ""
+    try:
+        line.spec.require_export_data()
+    except ValueError as exc:
+        spec_issue = str(exc)
+    try:
+        return LineReview(spec_issue, "", calculate_line(line))
+    except ValueError as exc:
+        return LineReview(spec_issue, str(exc), None)
 
 
 def tokens(value: str) -> set[str]:

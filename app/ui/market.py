@@ -40,9 +40,11 @@ from app.core.market import (
     normalized_unit,
     unique_market_sources,
 )
+from app.core.market_transfer import initial_spec
 
 from .files import atomic_write
 from .market_draft import DraftStore, MarketDraft
+from .market_transfer import MarketTransferDialog
 from .procurement import ProcurementPage
 
 
@@ -197,6 +199,10 @@ class MarketPage(QWidget):
         self.open_result_archive.clicked.connect(lambda: self.open_archive(self.results_table, self.visible_results))
         self.open_result_archive.setEnabled(False)
         details.addWidget(self.open_result_archive)
+        self.transfer_result = QPushButton("В закупку…")
+        self.transfer_result.setEnabled(False)
+        self.transfer_result.clicked.connect(lambda: self.transfer_sources(False))
+        details.addWidget(self.transfer_result)
         results_layout.addLayout(details)
         self.results_table.itemSelectionChanged.connect(self.result_selected)
         self.results_table.cellDoubleClicked.connect(
@@ -247,6 +253,11 @@ class MarketPage(QWidget):
         self.draft_status.hide()
         study_layout.addWidget(self.draft_status)
         files = QHBoxLayout()
+        self.transfer_study = QPushButton("В закупку…")
+        self.transfer_study.setObjectName("primary")
+        self.transfer_study.setEnabled(False)
+        self.transfer_study.clicked.connect(lambda: self.transfer_sources(True))
+        files.addWidget(self.transfer_study)
         files.addStretch()
         self.control(files, "Открыть подборку", self.load_study)
         self.control(files, "Сохранить", self.save_study)
@@ -258,11 +269,49 @@ class MarketPage(QWidget):
         self.procurement = ProcurementPage(spec_path)
         self.procurement.editor.price_added.connect(self.add_catalog_price)
         self.procurement.editor.archive_requested.connect(self.search_from_spec)
+        self.procurement.prices.archive_requested.connect(self.archive_requested.emit)
         self.views.addTab(self.procurement, "Подготовка закупки")
         self.views.currentChanged.connect(
             lambda _: search_panel.setVisible(self.views.currentWidget() is not self.procurement)
         )
         self.render_estimates()
+
+    def transfer_sources(self, from_study: bool) -> None:
+        page = self.procurement
+        if page.pending:
+            self.status.setText("Дождитесь окончания подбора аналогов в закупке или отмените его.")
+            return
+        table, items = ((self.study_table, self.sources) if from_study
+                        else (self.results_table, self.visible_results))
+        selected = tuple(items[i] for i in self.selected(table) if 0 <= i < len(items))
+        if not selected:
+            self.status.setText("Выберите цены или документы в таблице.")
+            return
+        defaults = (
+            initial_spec(selected, self.subject.text(), self.amount.text(), self.unit.text())
+            if from_study else initial_spec(selected)
+        )
+        draft = page.current()
+        dialog = MarketTransferDialog(self, selected, draft.lines, page.index, defaults)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            position = dialog.target
+            lines = list(draft.lines)
+            line = dialog.preview.apply()
+            if position == -1:
+                position = len(lines)
+                lines.append(line)
+            else:
+                lines[position] = line
+            page.present(draft.model_copy(update={"lines": tuple(lines)}), position)
+            self.views.setCurrentWidget(page)
+            page.views.setCurrentWidget(page.prices)
+            page.prices.table.setCurrentCell(len(dialog.preview.original.evidence), 1)
+            page.edited()
+            page.message(
+                f"Источники из исследования — {len(dialog.preview.additions)}. "
+                "Сверьте требования и цены перед выгрузкой."
+            )
+        dialog.deleteLater()
 
     def add_catalog_price(self, source: MarketSource) -> None:
         if self.append_sources([source]):
@@ -365,6 +414,7 @@ class MarketPage(QWidget):
         source = self.current_source(self.results_table, self.visible_results)
         detail = (source.excerpt or source.calculation_note) if source else ""
         self.open_result_archive.setEnabled(bool(source and source.archive))
+        self.transfer_result.setEnabled(bool(self.selected(self.results_table)))
         if source and source.excerpt:
             self.result_detail.setFixedHeight(84)
             self.result_detail.setPlainText(f"{count}\n{detail}")
@@ -427,6 +477,7 @@ class MarketPage(QWidget):
 
     def update_toggle(self) -> None:
         current = self.current_source(self.study_table, self.sources)
+        self.transfer_study.setEnabled(bool(self.selected(self.study_table)))
         self.open_study_archive.setEnabled(bool(current and current.archive))
         prices = [
             self.sources[index] for index in self.selected(self.study_table)

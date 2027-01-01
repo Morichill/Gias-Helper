@@ -4,11 +4,8 @@ import re
 from collections import Counter
 from decimal import Decimal
 from io import BytesIO
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
-from docx import Document
-from docx.document import Document as WordDocument
-from docx.shared import Cm, Pt, RGBColor
 from pydantic import Field, TypeAdapter, ValidationError, field_validator, model_validator
 
 from app.core.config import MINSK
@@ -26,6 +23,9 @@ from app.database.schemas import Input, Quantity
 
 MAX_REQUIREMENTS = MAX_FACTS + 50
 QUANTITY = TypeAdapter(Quantity)
+
+if TYPE_CHECKING:
+    from docx.document import Document as WordDocument
 
 
 class SpecRow(Input):
@@ -152,7 +152,10 @@ def listing_source(card: ProductCard, pack_quantity: Decimal, unit: str) -> Mark
     )
 
 
-def spec_document(title: str) -> WordDocument:
+def spec_document(title: str) -> "WordDocument":
+    from docx import Document
+    from docx.shared import Cm, Pt, RGBColor
+
     document = Document()
     document.core_properties.title = title
     section = document.sections[0]
@@ -168,7 +171,7 @@ def spec_document(title: str) -> WordDocument:
     return document
 
 
-def add_spec(document: WordDocument, spec: PurchaseSpec, heading: str) -> None:
+def add_spec(document: "WordDocument", spec: PurchaseSpec, heading: str) -> None:
     quantity = spec.require_export_data()
     document.add_heading(heading, 1)
     document.add_paragraph(spec.subject)
@@ -192,7 +195,7 @@ def add_spec(document: WordDocument, spec: PurchaseSpec, heading: str) -> None:
         document.add_paragraph(content or "Уточнить при согласовании.")
 
 
-def add_product_reference(document: WordDocument, source: ProductCard, separate: bool = True) -> None:
+def add_product_reference(document: "WordDocument", source: ProductCard, separate: bool = True) -> None:
     if separate:
         document.add_heading("Справка об источнике", 1).paragraph_format.page_break_before = True
     document.add_paragraph(source.title)
@@ -208,7 +211,7 @@ def add_product_reference(document: WordDocument, source: ProductCard, separate:
         document.add_paragraph(f"Цена на странице — {source.price.amount:.2f} {source.price.currency}")
 
 
-def serialize_docx(document: WordDocument) -> bytes:
+def serialize_docx(document: "WordDocument") -> bytes:
     with BytesIO() as output:
         document.save(output)
         return output.getvalue()

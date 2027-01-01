@@ -1,12 +1,18 @@
 """Подготовка закупки с несколькими позициями и обоснованием цены."""
 
-from decimal import Decimal
 from html import escape
 from pathlib import Path
 from typing import Literal
 
 from PySide6.QtCore import QMimeData, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QTextCursor
+from PySide6.QtGui import (
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QKeySequence,
+    QShortcut,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -23,24 +29,26 @@ from app.core.procurement import (
     MAX_LINES,
     ProcurementDraft,
     ProcurementLine,
-    calculate_line,
     comparison_parameters,
     link_key,
     load_procurement,
     merge_evidence,
     pick_query,
+    price_total,
     product_links,
+    review_line,
 )
+from app.core.procurement_library import MAX_DRAFT_BYTES, ProcurementLibrary, default_name
 from app.core.procurement_report import price_text, procurement_docx
 from app.core.procurement_search import Comparison, ImportedProduct
 from app.core.product_card import ProductCard, plain_text
 from app.core.purchase_spec import PurchaseSpec, prepare_purchase_spec
 
 from .files import JsonDraftStore, atomic_write
+from .procurement_library import LibraryDialog
+from .procurement_overview import ProcurementOverview
 from .procurement_prices import PriceReviewPage
 from .purchase_spec import PurchaseSpecEditor, action
-
-MAX_DRAFT_BYTES = 16 * 1024**2
 
 
 class LinkList(QPlainTextEdit):
@@ -96,6 +104,7 @@ class ProcurementPage(QWidget):
     def __init__(self, legacy_path: Path | None) -> None:
         super().__init__()
         self.legacy_path = legacy_path
+        self.library = ProcurementLibrary(legacy_path.with_name("procurement-library.sqlite3")) if legacy_path else None
         self.store = (
             JsonDraftStore(legacy_path.with_name("procurement-draft.json"), ProcurementDraft) if legacy_path else None
         )
@@ -120,6 +129,7 @@ class ProcurementPage(QWidget):
         self.cancel_button.hide()
         root.addLayout(intake)
         self.status = QLabel(wordWrap=True, textFormat=Qt.TextFormat.PlainText)
+        self.status.hide()
         root.addWidget(self.status)
 
         positions = QHBoxLayout()
@@ -141,13 +151,33 @@ class ProcurementPage(QWidget):
         self.prices.search_requested.connect(lambda: self.request_comparisons((self.index,)))
         self.views.addTab(self.editor, "Характеристики и условия")
         self.views.addTab(self.prices, "Аналоги и расчёт цены")
+        self.overview = ProcurementOverview()
+        self.views.addTab(self.overview, "Сводка закупки")
+        self.overview.selected.connect(self.choose_row)
+        self.overview.navigate.connect(self.views.setCurrentIndex)
+        self.overview.compare_all.connect(lambda: self.request_comparisons(tuple(range(len(self.lines)))))
+        self.overview.export_sheet.connect(lambda: self.write_file("xlsx"))
+        self.overview.request_sheet.connect(lambda: self.write_file("request"))
+        self.overview.import_replies.connect(self.import_replies)
+        self.overview.compare_replies.connect(self.compare_replies)
         self.views.currentChanged.connect(self.switch_view)
         root.addWidget(self.views, 1)
 
-        self.summary = QLabel(textFormat=Qt.TextFormat.PlainText)
-        root.addWidget(self.summary)
+        info = QHBoxLayout()
+        self.summary = QLabel(textFormat=Qt.TextFormat.PlainText, wordWrap=True)
+        info.addWidget(self.summary, 1)
+        self.save_state = QLabel(textFormat=Qt.TextFormat.PlainText)
+        self.save_state.setObjectName("muted")
+        info.addWidget(self.save_state)
+        root.addLayout(info)
         files = QHBoxLayout()
         self.new_button = action(files, "Новый", self.reset)
+        self.library_button = action(files, "Библиотека…", self.open_library)
+        self.library_button.setVisible(self.library is not None)
+        self.library_button.setToolTip("Сохранить версию или восстановить закупку из истории (Ctrl+S)")
+        self.library_shortcut = QShortcut(QKeySequence.StandardKey.Save, self)
+        self.library_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.library_shortcut.activated.connect(self.open_library)
         self.open_button = action(files, "Открыть", self.open_file)
         self.save_button = action(files, "Сохранить JSON", lambda: self.write_file("json"))
         files.addStretch()
@@ -158,6 +188,7 @@ class ProcurementPage(QWidget):
 
     def message(self, text: str, details: str = "") -> None:
         self.status.setText(text)
+        self.status.setVisible(bool(text))
         self.status.setToolTip(f"<qt>{escape(details).replace(chr(10), '<br>')}</qt>" if details else "")
 
     def caption(self, index: int) -> str:
@@ -187,6 +218,8 @@ class ProcurementPage(QWidget):
 
     def present(self, draft: ProcurementDraft, index: int = 0) -> None:
         self.lines = list(draft.lines)
+        with QSignalBlocker(self.overview.problems):
+            self.overview.problems.setChecked(False)
         with QSignalBlocker(self.selector):
             self.selector.clear()
             self.selector.addItems([self.caption(i) for i in range(len(self.lines))])
@@ -204,22 +237,37 @@ class ProcurementPage(QWidget):
     def switch(self, index: int) -> None:
         self.snapshot()
         self.index = index
+        if self.views.currentWidget() is self.overview and self.overview.problems.isChecked():
+            if 0 <= index < len(self.lines) and review_line(self.lines[index]).ready:
+                with QSignalBlocker(self.overview.problems):
+                    self.overview.problems.setChecked(False)
         self.display()
 
+    def choose_row(self, index: int) -> None:
+        # На сводке модели уже актуальны. При навигации сохраняем ячейку и прокрутку таблицы.
+        if index != self.index:
+            with QSignalBlocker(self.selector):
+                self.selector.setCurrentIndex(index)
+            self.index = index
+            line = self.lines[index]
+            self.editor.present(line.spec)
+            self.prices.present(line)
+
     def switch_view(self, index: int) -> None:
-        if index == 1 and self.index >= 0:
+        if self.index >= 0:
             self.snapshot()
-            self.prices.present(self.lines[self.index])
+            if index == 1:
+                self.prices.present(self.lines[self.index])
+            elif index == 2:
+                self.show_summary()
 
     def show_summary(self) -> None:
-        ready = 0
-        total = Decimal(0)
-        for line in self.lines:
-            try:
-                total += calculate_line(line).total
-                ready += 1
-            except ValueError:
-                continue
+        reviews = tuple(review_line(line) for line in self.lines)
+        if self.views.currentWidget() is self.overview:
+            self.overview.present(self.lines, reviews, self.index)
+        results = [review.result for review in reviews if review.result is not None]
+        ready = len(results)
+        total = price_total(results)
         label = "Предельная стоимость" if ready == len(self.lines) else "Сумма рассчитанных позиций"
         if ready:
             text = f"{label} — {price_text(total)} BYN · рассчитано {ready} из {len(self.lines)}"
@@ -235,6 +283,7 @@ class ProcurementPage(QWidget):
             self.selector.setItemText(self.index, self.caption(self.index))
         self.show_summary()
         if self.autosave:
+            self.save_state.setText("Сохраняем…")
             self.timer.start()
 
     def controls(self) -> None:
@@ -249,6 +298,8 @@ class ProcurementPage(QWidget):
         self.cancel_button.setVisible(not editable)
         self.cancel_button.setEnabled(not editable)
         self.new_button.setEnabled(editable and selected)
+        self.library_button.setEnabled(editable)
+        self.library_shortcut.setEnabled(editable and self.library is not None)
         self.open_button.setEnabled(editable)
         for button in (self.save_button, self.export_button, self.spec_button):
             button.setEnabled(editable and selected)
@@ -341,7 +392,7 @@ class ProcurementPage(QWidget):
             self.lines[index] = line.model_copy(update={"evidence": merged})
             problems.extend(f"Позиция {index + 1} · {error}" for error in result.errors)
         self.display()
-        self.views.setCurrentIndex(1)
+        self.views.setCurrentIndex(2 if len(results) > 1 else 1)
         suffix = " Есть ошибки источников. Подробности при наведении." if problems else ""
         self.message(f"Добавлено источников — {count}. Подтвердите сопоставимые цены." + suffix, "\n".join(problems))
         self.edited()
@@ -373,17 +424,49 @@ class ProcurementPage(QWidget):
     def remove_line(self) -> None:
         if self.index < 0 or not self.confirm("Удаление позиции", "Удалить позицию и её подборку цен?"):
             return
-        self.snapshot()
+        if not self.backup("До удаления позиции"):
+            return
         self.lines.pop(self.index)
         self.present(ProcurementDraft(lines=tuple(self.lines)), max(0, min(self.index, len(self.lines) - 1)))
         self.edited()
 
     def reset(self) -> None:
-        if self.confirm("Новая закупка", "Очистить текущий черновик?"):
+        if self.confirm("Новая закупка", "Очистить текущий черновик?") and self.backup("Перед очисткой"):
             self.present(ProcurementDraft())
+            self.views.setCurrentIndex(0)
             self.links.clear()
             self.message("")
             self.edited()
+
+    def backup(self, reason: str) -> bool:
+        draft = self.current()
+        if draft.lines and self.library:
+            try:
+                self.library.save(draft, default_name(draft), reason=reason)
+            except (OSError, ValueError) as exc:
+                self.message(f"Изменения отменены. Не удалось сохранить резервную копию. {exc}")
+                return False
+        return True
+
+    def replace_draft(self, draft: ProcurementDraft, reason: str) -> None:
+        if self.lines:
+            if not self.confirm("Открытие закупки", "Заменить текущий черновик выбранной закупкой?"):
+                return
+            if not self.backup(reason):
+                return
+        self.present(draft)
+        self.views.setCurrentIndex(2 if len(draft.lines) > 1 else 0)
+        self.links.clear()
+        self.edited()
+        self.message(f"Закупка открыта. Позиций — {len(draft.lines)}.")
+
+    def open_library(self) -> None:
+        if self.library is None or self.pending:
+            return
+        dialog = LibraryDialog(self, self.library, self.current())
+        if dialog.exec() and dialog.chosen is not None:
+            self.replace_draft(dialog.chosen, "Перед восстановлением")
+        dialog.deleteLater()
 
     def restore_draft(self) -> None:
         if self.store is None:
@@ -405,37 +488,97 @@ class ProcurementPage(QWidget):
             try:
                 self.store.write(self.current())
             except (OSError, ValueError) as exc:
+                self.save_state.setText("Не сохранено")
                 self.message(f"Черновик не сохранён. {exc}")
+            else:
+                self.save_state.setText("Черновик сохранён")
 
     def open_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Открыть закупку", "", "Черновик закупки (*.json)")
-        if not path or (self.lines and not self.confirm("Открытие закупки", "Заменить текущий черновик?")):
+        if not path:
             return
         try:
             with Path(path).open("rb") as stream:
                 raw = stream.read(MAX_DRAFT_BYTES + 1)
             if len(raw) > MAX_DRAFT_BYTES:
                 raise ValueError("Слишком большой файл.")
-            self.present(load_procurement(raw))
-        except (OSError, ValueError):
+            draft = load_procurement(raw)
+        except (OSError, ValueError, RecursionError):
             self.message("Файл закупки не удалось открыть. Текущий черновик сохранён.")
             return
-        self.links.clear()
-        self.edited()
+        self.replace_draft(draft, "Перед открытием файла")
 
-    def write_file(self, kind: Literal["json", "docx", "spec"]) -> None:
+    def compare_replies(self) -> None:
+        from .quotations import SupplierComparison
+
+        dialog = SupplierComparison(self, self.current())
+        dialog.exec()
+        dialog.deleteLater()
+
+    def import_replies(self) -> None:
+        from app.core.quotations import MAX_RESPONSES
+        from app.core.quote_workbook import read_response_file, validate_request
+
+        from .quotations import QuoteImportDialog
+
+        paths, _ = QFileDialog.getOpenFileNames(self, "Выберите ответы поставщиков", "", "Excel (*.xlsx)")
+        if not paths or self.pending:
+            return
+        if len(paths) > MAX_RESPONSES:
+            self.message(f"Выберите не более {MAX_RESPONSES} файлов за один раз.")
+            return
+        draft = self.current()
+        try:
+            validate_request(draft)
+            responses = tuple(read_response_file(draft, Path(path)) for path in paths)
+            dialog = QuoteImportDialog(self, draft, responses)
+        except ValueError as exc:
+            self.message(f"Ответы не загружены. {exc}")
+            return
+        accepted = dialog.exec()
+        result = dialog.change
+        dialog.deleteLater()
+        if not accepted or not result.changed:
+            return
+        if not self.backup("До загрузки ответов"):
+            return
+        self.present(result.updated, next(i for i, count in enumerate(result.counts) if count))
+        self.views.setCurrentWidget(self.overview)
+        self.edited()
+        self.message(
+            f"Загружено цен — {result.changed}, из них заменено — {result.replaces}. "
+            "Проверьте цены в позициях или откройте сравнение в меню «Запрос цен»."
+        )
+
+    def write_file(self, kind: Literal["json", "docx", "spec", "xlsx", "request"]) -> None:
         draft = self.current()
         try:
             if kind == "json":
                 content = draft.model_dump_json(indent=2).encode("utf-8")
+            elif kind == "xlsx":
+                from app.core.procurement_xlsx import procurement_xlsx
+
+                content = procurement_xlsx(draft)
+            elif kind == "request":
+                from app.core.quote_workbook import quotation_template
+
+                content = quotation_template(draft)
             else:
                 content = procurement_docx(draft, with_prices=kind == "docx")
         except ValueError as exc:
+            if kind in ("spec", "docx", "request") and len(self.lines) > 1:
+                self.views.setCurrentWidget(self.overview)
+                self.overview.problems.setChecked(True)
+                for index, review in enumerate(self.overview.reviews):
+                    if review.spec_issue or (kind == "docx" and review.price_issue):
+                        self.overview.table.setCurrentCell(index, 0)
+                        break
             self.message(str(exc))
             return
-        extension = "json" if kind == "json" else "docx"
+        extension = {"spec": "docx", "request": "xlsx"}.get(kind, kind)
+        name = "Запрос цен" if kind == "request" else "Подготовка закупки"
         path, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить закупку", f"Подготовка закупки.{extension}", f"Файл (*.{extension})",
+            self, "Сохранить закупку", f"{name}.{extension}", f"Файл (*.{extension})",
         )
         if not path:
             return

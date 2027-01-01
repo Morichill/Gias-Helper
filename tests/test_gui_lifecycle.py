@@ -14,10 +14,10 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from app.ui.window import Window, configure_app
+
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
-
-from app.ui.window import Window, configure_app
 
 app = QApplication([])
 configure_app(app)
@@ -41,7 +41,8 @@ with TemporaryDirectory() as work:
             [sys.executable, "-c", script, position],
             cwd=Path(__file__).resolve().parents[1],
             env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
-            timeout=30,
+            # The child has a separate 15-second Qt watchdog once the event loop starts.
+            timeout=90,
             capture_output=True,
             text=True,
         )

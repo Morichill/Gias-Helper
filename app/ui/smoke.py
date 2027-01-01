@@ -12,16 +12,24 @@ from typing import Any
 from zipfile import ZipFile
 
 from playwright.async_api import async_playwright
-from PySide6.QtWidgets import QApplication
 
+from app.analyzer.models import Block, Source
 from app.analyzer.ocr import recognize
+from app.core.expert_auto import discover
+from app.core.expert_report import expert_docx, expert_xlsx
 from app.core.market import MarketSource
 from app.core.procurement import PriceEvidence, ProcurementDraft, ProcurementLine
 from app.core.procurement_report import procurement_docx
 from app.core.product_card import parse_product_page
 from app.core.product_http import ProductPage
 from app.core.purchase_spec import PurchaseSpec, docx_bytes, prepare_purchase_spec
-from app.database.types import utc_now
+from app.database.models import Tender
+from app.database.types import Portal, utc_now
+
+# isort: split
+from PySide6.QtWidgets import QApplication
+
+from app.ui.expert import ExpertDialog
 from app.ui.window import Window, configure_app
 
 
@@ -30,7 +38,13 @@ def verify_ocr() -> str:
     from tempfile import TemporaryDirectory
 
     from PySide6.QtCore import QRectF
-    from PySide6.QtGui import QFont, QPainter, QPdfWriter
+    from PySide6.QtGui import QFont, QFontDatabase, QPainter, QPdfWriter
+
+    # Плагин offscreen на Windows может создать PDF с квадратами вместо кириллицы.
+    if os.name == "nt" and QApplication.platformName() == "offscreen":
+        font = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "arial.ttf"
+        if "Arial" not in QFontDatabase.families() and font.is_file():
+            QFontDatabase.addApplicationFont(str(font))
 
     with TemporaryDirectory() as work:
         path = Path(work) / "sample.pdf"
@@ -83,6 +97,101 @@ def verify_procurement(window: Window) -> bool:
     return all(value in body for value in (
         "Офисная бумага", "Бумага цветная", "Контроль условий сопоставимости", "Итого — 13,00 BYN",
     ))
+
+
+def verify_quotation_workflow(window: Window) -> bool:
+    from openpyxl import load_workbook
+
+    from app.core.procurement_library import default_name
+    from app.core.procurement_xlsx import procurement_xlsx
+    from app.core.quotations import import_quotes
+    from app.core.quote_workbook import quotation_template, read_quotation
+
+    page = window.market.procurement
+    draft = page.current()
+    book = load_workbook(BytesIO(quotation_template(draft)))
+    book["Поставщик"]["B2"] = "Контрольный поставщик"
+    book["Поставщик"]["B3"] = utc_now().date()
+    for row in (2, 3):
+        book["Цены"].cell(row, 6, 8)
+    filled = BytesIO()
+    book.save(filled)
+    result = import_quotes(draft, (read_quotation(draft, filled.getvalue()),), approved=True)
+    if result.changed != 2 or page.library is None:
+        return False
+    page.library.save(result.updated, default_name(result.updated))
+    entry, = page.library.entries()
+    restored = page.library.load(entry)
+    report = load_workbook(BytesIO(procurement_xlsx(restored)), read_only=True)
+    try:
+        return restored == result.updated and report["Предложения"]["C2"].value == 16
+    finally:
+        report.close()
+
+
+def verify_bid_costs() -> bool:
+    from openpyxl import load_workbook
+
+    from app.core.bid import BidPlan, LotQuote
+    from app.core.bid_costs import CostItem
+    from app.core.bid_report import bid_xlsx
+
+    items = (CostItem(name="Доставка", rate=Decimal("3.45"), quantity=Decimal(2)),)
+    plan = BidPlan(
+        revision=1, lots=("1", "2"), by_lot=True, shared_costs=items,
+        quotes=(
+            LotQuote(lot="1", price=Decimal(20), costs=Decimal(10)),
+            LotQuote(lot="2", price=Decimal(20), costs=Decimal(5)),
+        ),
+    )
+    scenario = plan.scenario()
+    if scenario is None:
+        return False
+    report = load_workbook(BytesIO(bid_xlsx("Контрольная заявка", scenario, Decimal(5))), read_only=True)
+    try:
+        sheet = report["Смета"]
+        return bool(
+            sheet["B3"].value == "Доля общих затрат" and sheet["E3"].value == 4.6
+            and sheet["E6"].value == 21.9
+        )
+    finally:
+        report.close()
+
+
+def verify_bid_package(work: Path) -> bool:
+    from app.core.bid_package import capture_file, write_bid_zip
+
+    sample = work / "Заявка.txt"
+    archive_path = work / "files.zip"
+    sample.write_text("Предложение", encoding="utf-8")
+    write_bid_zip(archive_path, (capture_file(sample, revision=1),), revision=1)
+    with ZipFile(archive_path) as archive:
+        return archive.namelist() == [sample.name] and archive.read(sample.name) == sample.read_bytes()
+
+
+def verify_expert(window: Window) -> bool:
+    row = Tender(
+        external_id="TEST", portal=Portal.GIAS, revision=1, title="Проверка бумаги",
+        buyer_name="Учебный пример", fingerprint="sample", lots=[], documents=[],
+    )
+    dialog = ExpertDialog(row, window.worker, False, window)
+    review = discover(dialog.review, [
+        Source(name="Задание.docx", parent="", blocks=[
+            Block(location="абз. 1", text="Плотность: не менее 80 г/м²"),
+        ]),
+        Source(name="Заявка.pdf", parent="", blocks=[
+            Block(location="стр. 1", text="Участник: Тест\nПлотность: 75 г/м²\nСтоимость: 240 BYN"),
+        ]),
+    ])
+    dialog.save_item(review.items[0])
+    with ZipFile(BytesIO(expert_docx(dialog.review))) as document:
+        body = document.read("word/document.xml").decode("utf-8")
+    with ZipFile(BytesIO(expert_xlsx(dialog.review))) as book:
+        return (
+            dialog.table.rowCount() == 1
+            and "на 5 г/м²" in body and "240 BYN" in body
+            and "xl/worksheets/sheet1.xml" in book.namelist()
+        )
 
 
 async def browser() -> str:
@@ -138,6 +247,10 @@ def run_smoke(output: Path) -> int:
                 try:
                     status["purchase_spec"] = verify_purchase_spec(window)
                     status["procurement_price"] = status["purchase_spec"] and verify_procurement(window)
+                    status["quotations"] = status["procurement_price"] and verify_quotation_workflow(window)
+                    status["bid_costs"] = verify_bid_costs()
+                    status["bid_package"] = verify_bid_package(Path(work))
+                    status["expert"] = verify_expert(window)
                     status["ocr"] = verify_ocr()
                     if "ЗАКУПК" not in status["ocr"].upper():
                         raise ValueError("Русский OCR не распознал тестовую строку")
@@ -178,4 +291,8 @@ def run_smoke(output: Path) -> int:
         or not status.get("portfolio")
         or not status.get("purchase_spec")
         or not status.get("procurement_price")
+        or not status.get("quotations")
+        or not status.get("bid_costs")
+        or not status.get("bid_package")
+        or not status.get("expert")
     )

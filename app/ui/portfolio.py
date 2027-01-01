@@ -3,7 +3,7 @@
 from datetime import date, datetime
 from html import escape
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 
 from pydantic import ValidationError
 from PySide6.QtCore import QDate, Qt, QTimer, Signal
@@ -38,6 +38,7 @@ from app.core.portfolio import (
     URGENCY_LABELS,
     FollowUp,
     PortfolioEntry,
+    PortfolioScope,
     portfolio_csv,
     portfolio_view,
 )
@@ -51,6 +52,8 @@ SCOPE_LABELS = {
     "attention": "Сегодня и просрочено",
     "changed": "Есть изменения",
     "high": "Высокий приоритет",
+    "bid_review": "Заявки на проверку",
+    "bid_done": "Проверенные заявки",
     "all": "Все, включая архив",
 }
 
@@ -168,7 +171,7 @@ class PortfolioPage(QWidget):
         highlights = QHBoxLayout()
         self.counters = {}
         for key, text in (
-            ("total", "Закупок в портфеле"),
+            ("total", "Закупок в выборке"),
             ("due", "Сегодня и просрочено"),
             ("revised", "Новые редакции"),
         ):
@@ -288,16 +291,22 @@ class PortfolioPage(QWidget):
         selected = self.selected()
         now = datetime.now(MINSK)
         state = self.stage.currentData()
-        scope = cast(Literal["active", "all", "attention", "changed", "high"], self.scope.currentData())
+        scope = cast(PortfolioScope, self.scope.currentData())
         self.visible_entries = portfolio_view(
             self.entries, self.search.text(), Workflow(state) if state else None, scope, now,
         )
-        due_count = sum(entry.urgency(now) in ("overdue", "today") for entry in self.entries)
-        changed_count = sum(entry.changed for entry in self.entries)
-        self.counters["total"].setText(str(len(self.entries)))
+        due_count = sum(entry.urgency(now) in ("overdue", "today") for entry in self.visible_entries)
+        changed_count = sum(entry.changed for entry in self.visible_entries)
+        self.counters["total"].setText(str(len(self.visible_entries)))
         self.counters["due"].setText(str(due_count))
         self.counters["revised"].setText(str(changed_count))
-        self.overview.setText(f"Показано {len(self.visible_entries)} из {len(self.entries)}")
+        to_review = sum(
+            e.bid.status == "bid_review" and e.tender.workflow in (Workflow.NEW, Workflow.IN_PROGRESS)
+            for e in self.visible_entries
+        )
+        self.overview.setText(
+            f"Показано {len(self.visible_entries)} из {len(self.entries)}  ·  Заявок на проверку — {to_review}"
+        )
         self.table.blockSignals(True)
         try:
             self.table.clearContents()
@@ -317,7 +326,8 @@ class PortfolioPage(QWidget):
                     when = f"{stamp}  {URGENCY_LABELS[urgency]}\n{kind}"
                 values = (
                     f"{tender.title}\n№ {tender.external_id} · {tender.buyer_name}",
-                    tracking.action or "—", when, PORTFOLIO_STATES[tender.workflow],
+                    tracking.action or "—", when,
+                    "\n".join(filter(None, (PORTFOLIO_STATES[tender.workflow], entry.bid.label))),
                     PRIORITIES[tracking.priority] + ("\nНовая редакция" if entry.changed else ""),
                 )
                 for column, value in enumerate(values):
@@ -325,6 +335,8 @@ class PortfolioPage(QWidget):
                     item.setToolTip(value)
                     if column == 2 and urgency in ("overdue", "today"):
                         item.setForeground(QBrush(QColor("#9a3412" if urgency == "today" else "#b42318")))
+                    if column == 3 and entry.bid.status == "bid_review":
+                        item.setForeground(QBrush(QColor("#9a3412")))
                     self.table.setItem(index, column, item)
             if restore is not None:
                 self.table.selectRow(restore)
@@ -341,7 +353,8 @@ class PortfolioPage(QWidget):
         if entry is not None:
             tags = ", ".join(entry.tracking.tags)
             notes = " ".join(entry.tracking.notes.split())
-            text = " · ".join(filter(None, (tags, notes[:210])))
+            bid = f"Заявка · {entry.bid.label}" if entry.bid.label else ""
+            text = " · ".join(filter(None, (bid, tags, notes[:210])))
             self.details.setText(text or f"Редакция {entry.tender.revision} · № {entry.tender.external_id}")
             due = entry.tracking.due
             action = entry.tracking.action or "Действие пока не задано"
@@ -349,6 +362,7 @@ class PortfolioPage(QWidget):
             self.summary.setHtml(
                 f"<h3>№ {escape(entry.tender.external_id)} · {escape(entry.tender.title)}</h3>"
                 f"<p>{escape(entry.tender.buyer_name)}</p>"
+                f"<p><strong>{escape(bid)}</strong></p>"
                 f"<p style='color:#324b95'>{escape(tags)}</p>"
                 f"<p><strong>{escape(action)}</strong>{task_date}</p>"
                 f"<p>{escape(entry.tracking.notes).replace(chr(10), '<br>')}</p>"

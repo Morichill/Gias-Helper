@@ -6,7 +6,28 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QLocale, QSignalBlocker, QSize, Qt, QTimer, QUrl
+from app.analyzer.models import Report
+from app.analyzer.rules import LABELS
+from app.core.bid import CHECKS, DECISIONS, BidPlan
+from app.core.config import MINSK, Settings, data_directory
+from app.core.portfolio import PORTFOLIO_STATES, PRIORITIES, FollowUp, PortfolioEntry
+from app.core.procurement_search import import_batch
+from app.database.models import SearchProfile, Tender
+from app.database.repository import BuyerScope, FeedFilters
+from app.database.types import Portal, Workflow
+
+# Shiboken inspects imports after Qt is loaded. Initialize the domain models first.
+# isort: split
+from PySide6.QtCore import (
+    QEvent,
+    QLocale,
+    QPropertyAnimation,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+)
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
@@ -23,6 +44,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -46,24 +68,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.analyzer.models import Report
-from app.analyzer.rules import LABELS
-from app.core.bid import CHECKS, DECISIONS, BidPlan
-from app.core.config import MINSK, Settings, data_directory
-from app.core.portfolio import PORTFOLIO_STATES, PRIORITIES, FollowUp, PortfolioEntry
-from app.core.procurement_search import import_batch
-from app.database.models import SearchProfile, Tender
-from app.database.repository import BuyerScope, FeedFilters
-from app.database.types import Portal, Workflow
-
 from .backend import PAGE_SIZE, Backend, UiLog
 from .bid import BidDialog
 from .calendar import CalendarTab
+from .expert import ExpertDialog
 from .forms import ProfileDialog, SettingsForm
 from .market import MarketPage
 from .portfolio import FollowUpDialog, PortfolioPage
 from .revisions import RevisionsDialog
-from .theme import STYLE
+from .theme import STYLE, icon
 
 WORKFLOWS = PORTFOLIO_STATES
 PORTALS = {Portal.GIAS: "ГИАС", Portal.GOSZAKUPKI: "Госзакупки"}
@@ -73,6 +86,27 @@ SECTIONS = (
     "Исследование рынка",
     "Портфель закупок",
 )
+SECTION_ICONS = ("feed", "analysis", "calendar", "filter", "settings", "market", "portfolio")
+SUBTITLES = (
+    "Выберите закупку для анализа и сверки предложений",
+    "Требования, подтверждающие документы и подготовка заявки",
+    "Сроки подачи, торгов и разъяснений",
+    "Условия поиска по двум площадкам",
+    "Параметры приложения и история проверок",
+    "Поиск аналогов, расчёт стоимости и подготовка задания",
+    "Отобранные закупки, приоритеты и следующие действия",
+)
+
+
+class Pages(QTabWidget):
+    """Минимум определяется только открытым разделом."""
+
+    def minimumSizeHint(self) -> QSize:
+        page = self.currentWidget()
+        return page.minimumSizeHint() if page else QSize(0, 0)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSizeHint()
 
 
 def label(text: str, role: str = "", *, wrap: bool = False) -> QLabel:
@@ -98,8 +132,9 @@ def table(headers: list[str], stretch: int) -> QTableWidget:
     widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
     widget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
     widget.setAlternatingRowColors(True)
+    widget.setShowGrid(False)
     widget.verticalHeader().hide()
-    widget.verticalHeader().setDefaultSectionSize(34)
+    widget.verticalHeader().setDefaultSectionSize(46)
     header = widget.horizontalHeader()
     header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
     header.setSectionResizeMode(stretch, QHeaderView.ResizeMode.Stretch)
@@ -151,6 +186,7 @@ class Window(QMainWindow):
         self.row: Tender | None = None
         self.report: Report | None = None
         self.bid_dialog: BidDialog | None = None
+        self.expert_dialog: ExpertDialog | None = None
         self.tracking_dialog: FollowUpDialog | None = None
         self.alert_id: int | None = None
         self.running = False
@@ -159,9 +195,7 @@ class Window(QMainWindow):
         self.loaded = False
         self.history_loaded = False
         self.buyer_scope: BuyerScope | None = None
-        self.tray = QSystemTrayIcon(
-            self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon), self
-        )
+        self.tray = QSystemTrayIcon(icon("logo", "#0f9985"), self)
         self.setWindowIcon(self.tray.icon())
         self.tray.setToolTip("RB Tender Monitor")
         menu = QMenu(self)
@@ -217,37 +251,73 @@ class Window(QMainWindow):
         shell.setContentsMargins(0, 0, 0, 0)
         shell.setSpacing(0)
         sidebar = QWidget()
+        self.sidebar = sidebar
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(190)
+        sidebar.setFixedWidth(226)
         nav = QVBoxLayout(sidebar)
-        nav.setContentsMargins(14, 23, 14, 14)
+        nav.setContentsMargins(12, 22, 12, 18)
         nav.setSpacing(4)
-        nav.addWidget(label("RB Tender Monitor", "brand"))
-        nav.addWidget(label("Мониторинг закупок", "brandCaption"))
-        nav.addSpacing(20)
+        brand = QHBoxLayout()
+        mark = label("", "logo")
+        mark.setPixmap(icon("logo", "#102f40").pixmap(26, 26))
+        brand.addWidget(mark)
+        self.wordmark = QWidget()
+        names = QVBoxLayout(self.wordmark)
+        names.setContentsMargins(3, 0, 0, 0)
+        names.setSpacing(1)
+        names.addWidget(label("Tender Monitor", "brand"))
+        names.addWidget(label("Госзакупки Беларуси", "brandCaption"))
+        brand.addWidget(self.wordmark, 1)
+        nav.addLayout(brand)
+        nav.addSpacing(25)
         self.navigation = QListWidget()
         self.navigation.setObjectName("navigation")
         self.navigation.setAccessibleName("Разделы приложения")
         self.navigation.addItems(SECTIONS)
+        self.navigation.setIconSize(QSize(20, 20))
+        self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         for index in range(self.navigation.count()):
-            self.navigation.item(index).setSizeHint(QSize(150, 39))
+            entry = self.navigation.item(index)
+            entry.setIcon(icon(SECTION_ICONS[index]))
+            entry.setSizeHint(QSize(36, 48))
+            entry.setToolTip(SECTIONS[index])
+            entry.setData(Qt.ItemDataRole.AccessibleTextRole, SECTIONS[index])
         nav.addWidget(self.navigation, 1)
+        self.meta = label("Открываем локальную базу…", "meta", wrap=True)
+        nav.addWidget(self.meta)
+        self.run_button = button("Проверить порталы", self.scan)
+        self.run_button.setObjectName("scan")
+        self.run_button.setIcon(icon("scan", "#12384a"))
+        self.run_button.setToolTip("Проверить порталы")
+        self.run_button.setAccessibleName("Проверить порталы")
+        nav.addWidget(self.run_button)
         shell.addWidget(sidebar)
         body = QWidget()
         shell.addWidget(body, 1)
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(22, 17, 22, 12)
-        layout.setSpacing(11)
+        layout.setContentsMargins(20, 17, 20, 8)
+        layout.setSpacing(15)
         top = QHBoxLayout()
         heading = QVBoxLayout()
         heading.setSpacing(3)
         self.screen_title = label(SECTIONS[0], "screenTitle")
         heading.addWidget(self.screen_title)
-        self.meta = label("Открываем локальную базу…", "meta")
-        heading.addWidget(self.meta)
+        self.subtitle = label(SUBTITLES[0], "muted", wrap=True)
+        heading.addWidget(self.subtitle)
         top.addLayout(heading, 1)
-        self.run_button = button("Проверить порталы", self.scan, True)
-        top.addWidget(self.run_button)
+        self.expert_button = button("Эксперт при выборе", self.open_expert, True)
+        self.expert_button.setIcon(icon("expert", "#ffffff"))
+        self.expert_button.setIconSize(QSize(20, 20))
+        self.expert_button.setEnabled(False)
+        self.expert_button.setToolTip("Выберите закупку для сверки задания с предложениями участников")
+        top.addWidget(self.expert_button)
+        effect = QGraphicsOpacityEffect(self.screen_title)
+        effect.setOpacity(1)
+        self.screen_title.setGraphicsEffect(effect)
+        self.reveal = QPropertyAnimation(effect, b"opacity", self)
+        self.reveal.setDuration(145)
+        self.reveal.setStartValue(0.55)
+        self.reveal.setEndValue(1.0)
         layout.addLayout(top)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
@@ -255,11 +325,15 @@ class Window(QMainWindow):
         self.progress.setFixedHeight(3)
         self.progress.hide()
         layout.addWidget(self.progress)
-        self.tabs = QTabWidget()
+        self.tabs = Pages()
+        self.tabs.setObjectName("pages")
         self.tabs.tabBar().hide()
         self.navigation.currentRowChanged.connect(self.tabs.setCurrentIndex)
         self.tabs.currentChanged.connect(self.switch_section)
-        layout.addWidget(self.tabs, 1)
+        self.page_scroll = QScrollArea()
+        self.page_scroll.setWidgetResizable(True)
+        self.page_scroll.setWidget(self.tabs)
+        layout.addWidget(self.page_scroll, 1)
         self.build_feed()
         self.build_analysis()
         self.calendar = CalendarTab()
@@ -303,6 +377,15 @@ class Window(QMainWindow):
         if index >= 0:
             self.navigation.setCurrentRow(index)
             self.screen_title.setText(SECTIONS[index])
+            self.subtitle.setText(SUBTITLES[index])
+            self.expert_button.setVisible(index in (0, 1))
+            self.expert_button.setEnabled(self.row is not None and (index == 1 or self.analysis_button.isEnabled()))
+            self.tabs.updateGeometry()
+            self.page_scroll.horizontalScrollBar().setValue(0)
+            self.page_scroll.verticalScrollBar().setValue(0)
+            if self.style().styleHint(QStyle.StyleHint.SH_Widget_Animate):
+                self.reveal.stop()
+                self.reveal.start()
 
     def focus_search(self) -> None:
         self.tabs.setCurrentIndex(0)
@@ -312,8 +395,18 @@ class Window(QMainWindow):
     def build_feed(self) -> None:
         widget = QWidget()
         layout = QVBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(13)
+        filter_panel = QFrame()
+        filter_panel.setObjectName("card")
+        panel = QVBoxLayout(filter_panel)
+        panel.setContentsMargins(13, 12, 13, 12)
+        panel.setSpacing(9)
+        layout.addWidget(filter_panel)
         filters = QHBoxLayout()
         self.search = QLineEdit(placeholderText="Номер, предмет, заказчик или УНП")
+        self.search.setObjectName("feedSearch")
+        self.search.addAction(icon("search", "#56717f"), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setClearButtonEnabled(True)
         self.search.setMaxLength(300)
         self.search.setAccessibleName("Поиск закупок")
@@ -333,7 +426,7 @@ class Window(QMainWindow):
         filters.addWidget(self.search, 1)
         filters.addWidget(self.portal)
         filters.addWidget(self.status)
-        layout.addLayout(filters)
+        panel.addLayout(filters)
         order = QHBoxLayout()
         self.feed_period = QComboBox()
         self.feed_period.setAccessibleName("Срок подачи предложений")
@@ -357,7 +450,7 @@ class Window(QMainWindow):
         order.addWidget(self.feed_tracked)
         order.addStretch(1)
         order.addWidget(button("Сбросить", self.reset_feed_filters))
-        layout.addLayout(order)
+        panel.addLayout(order)
         self.buyer_scope_label = label("", "number", wrap=True)
         self.buyer_scope_label.hide()
         layout.addWidget(self.buyer_scope_label)
@@ -374,15 +467,22 @@ class Window(QMainWindow):
         work.setSpacing(12)
         listing = QVBoxLayout()
         listing.setSpacing(6)
-        self.feed_caption = label("Лента закупок", "muted")
+        self.feed_caption = label("Лента закупок", "panelTitle")
         listing.addWidget(self.feed_caption)
         listing.addWidget(self.feed_table, 1)
-        self.feed_empty = label(
-            "Закупок пока нет. Создайте профиль и запустите проверку.", "muted", wrap=True
-        )
+        self.feed_empty = label("", "empty", wrap=True)
         self.feed_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.feed_empty.hide()
-        listing.addWidget(self.feed_empty, 1)
+        self.empty_panel = QFrame()
+        self.empty_panel.setObjectName("card")
+        blank = QVBoxLayout(self.empty_panel)
+        blank.addStretch()
+        blank.addWidget(self.feed_empty)
+        self.empty_action = button("Создать профиль", self.empty_feed_action, True)
+        blank.addWidget(self.empty_action, 0, Qt.AlignmentFlag.AlignHCenter)
+        blank.addStretch()
+        self.empty_panel.hide()
+        listing.addWidget(self.empty_panel, 1)
         work.addLayout(listing, 1)
         self.preview = self.build_preview()
         work.addWidget(self.preview)
@@ -393,12 +493,13 @@ class Window(QMainWindow):
         for key, name in WORKFLOWS.items():
             self.workflow.addItem(name, key.value)
         self.workflow.activated.connect(self.change_workflow)
-        self.folder_button = button("Открыть папку", lambda: self.open_file("folder_path"))
-        self.zip_button = button("Открыть ZIP", lambda: self.open_file("zip_path"))
+        self.folder_button = button("Папка", lambda: self.open_file("folder_path"))
+        self.folder_button.setIcon(icon("folder", "#426170"))
+        self.zip_button = button("ZIP", lambda: self.open_file("zip_path"))
         foot.addWidget(self.workflow)
         foot.addWidget(self.folder_button)
         foot.addWidget(self.zip_button)
-        self.analysis_button = button("Анализ", self.show_analysis)
+        self.analysis_button = button("Анализ лотов", self.show_analysis, True)
         self.track_button = button("В портфель", lambda: self.edit_tracking(self.row))
         for action in (
             self.workflow, self.folder_button, self.zip_button, self.analysis_button, self.track_button,
@@ -418,11 +519,11 @@ class Window(QMainWindow):
     def build_preview(self) -> QFrame:
         card = QFrame()
         card.setObjectName("card")
-        card.setFixedWidth(268)
+        card.setFixedWidth(292)
         layout = QVBoxLayout(card)
         layout.setContentsMargins(14, 15, 14, 14)
         layout.setSpacing(12)
-        layout.addWidget(label("Карточка закупки", "panelTitle"))
+        layout.addWidget(label("Выбрано в ленте", "panelTitle"))
         self.preview_number = label("Выберите строку в ленте", "number", wrap=True)
         self.preview_title = label("", "selectionTitle", wrap=True)
         self.preview_buyer = label("", "muted", wrap=True)
@@ -550,6 +651,9 @@ class Window(QMainWindow):
     def refresh(self) -> None:
         self.worker.submit("snapshot", self.worker.snapshot)
         self.refresh_feed()
+        self.refresh_portfolio()
+
+    def refresh_portfolio(self) -> None:
         self.portfolio_generation += 1
         self.worker.submit(f"portfolio:{self.portfolio_generation}", self.worker.portfolio)
 
@@ -603,6 +707,19 @@ class Window(QMainWindow):
         self.page = max(0, self.page + step)
         self.refresh_feed()
 
+    def empty_feed_action(self) -> None:
+        if self.filtered():
+            self.reset_feed_filters()
+        elif self.profiles:
+            self.scan()
+        else:
+            self.tabs.setCurrentIndex(3)
+            self.edit_profile(False)
+
+    def filtered(self) -> bool:
+        return bool(self.search.text().strip() or self.portal.currentData() or self.status.currentData()
+                    or self.feed_period.currentIndex() or self.feed_tracked.isChecked() or self.buyer_scope)
+
     def show_feed(self, rows: list[Tender]) -> None:
         current = self.selected
         visible_ids = {row.id for row in rows[:PAGE_SIZE]}
@@ -635,14 +752,19 @@ class Window(QMainWindow):
         self.feed_table.blockSignals(False)
         self.feed_table.setVisible(bool(rows))
         self.feed_empty.setVisible(not rows)
+        self.empty_panel.setVisible(not rows)
+        self.preview.setVisible(bool(rows) and self.width() >= 1310 and self.height() >= 720)
         self.feed_empty.setText(
-            "Совпадений нет. Измените запрос или сбросьте фильтры."
-            if (self.search.text().strip() or self.portal.currentData() or self.status.currentData()
-                or self.feed_period.currentIndex() or self.feed_tracked.isChecked() or self.buyer_scope)
-            else "Лента пуста. Добавьте поисковый профиль и нажмите «Проверить порталы»."
+            "Совпадений нет. Измените запрос или сбросьте фильтры." if self.filtered()
+            else "Закупок пока нет. Проверьте порталы по вашим профилям." if self.profiles
+            else "Задайте ключевые слова и заказчиков, чтобы найти первые закупки."
+        )
+        self.empty_action.setText(
+            "Сбросить фильтры" if self.filtered()
+            else "Проверить порталы" if self.profiles else "Создать профиль"
         )
         self.feed_caption.setText(
-            f"На странице: {min(PAGE_SIZE, len(rows))}" if rows else "Лента закупок"
+            f"Лента закупок  ·  {min(PAGE_SIZE, len(rows))}" if rows else "Лента закупок"
         )
         if current not in visible_ids:
             self.disable_feed_actions()
@@ -676,6 +798,8 @@ class Window(QMainWindow):
             self.select(item.data(Qt.ItemDataRole.UserRole))
 
     def disable_feed_actions(self) -> None:
+        if self.tabs.currentIndex() == 0:
+            self.expert_button.setEnabled(False)
         for control in (
             self.workflow, self.folder_button, self.zip_button, self.analysis_button, self.track_button,
         ):
@@ -688,6 +812,7 @@ class Window(QMainWindow):
             self.disable_feed_actions()
             return
         self.workflow.setEnabled(True)
+        self.expert_button.setEnabled(True)
         self.analysis_button.setEnabled(True)
         self.track_button.setEnabled(True)
         self.track_button.setText("В портфеле" if row.follow_up is not None else "В портфель")
@@ -729,6 +854,7 @@ class Window(QMainWindow):
 
     def select(self, key: int) -> None:
         self.selected = key
+        self.expert_button.setEnabled(False)
         self.row = None
         self.report = None
         self.recheck.setEnabled(False)
@@ -774,6 +900,21 @@ class Window(QMainWindow):
     def show_analysis(self) -> None:
         self.tabs.setCurrentIndex(1)
 
+    def open_expert(self) -> None:
+        if self.row is None or self.expert_dialog is not None:
+            return
+        try:
+            dialog = ExpertDialog(self.row, self.worker, self.settings.ocr_enabled if self.settings else True, self)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "Ошибка чтения черновика", str(exc))
+            return
+        self.expert_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self.expert_dialog = None
+            dialog.deleteLater()
+
     def render_evidence(self) -> None:
         if not self.report:
             self.evidence.clear()
@@ -794,6 +935,7 @@ class Window(QMainWindow):
 
     def show_detail(self, row: Tender, report: Report | None) -> None:
         self.row, self.report = row, report
+        self.expert_button.setEnabled(True)
         self.bid_button.setEnabled(True)
         self.market_button.setEnabled(True)
         self.analysis_track.setEnabled(True)
@@ -981,6 +1123,7 @@ class Window(QMainWindow):
             if self.row and self.row.id == dialog.tender.id:
                 self.row.bid_plan = data.model_dump(mode="json")
                 self.update_bid_caption()
+            self.refresh_portfolio()
             self.statusBar().showMessage("Подготовка заявки сохранена")
         elif name in ("profile", "workflow", "settings"):
             if name == "settings":
@@ -996,6 +1139,8 @@ class Window(QMainWindow):
         self.logs.appendPlainText(text)
 
     def failure(self, name: str, message: str) -> None:
+        if name.startswith("expert:"):
+            return  # Ошибка отображается в соответствующем редакторе документа.
         if name == "market":
             self.market.show_results(self.market.results, message)
         if name in ("procurement-batch", "procurement-search"):
@@ -1029,7 +1174,7 @@ class Window(QMainWindow):
     def cycle_changed(self, running: bool, message: str) -> None:
         self.running = running
         self.progress.setVisible(running)
-        self.run_button.setText("Проверяем порталы…" if running else "Проверить порталы")
+        self.update_scan_caption()
         self.run_button.setEnabled(not running and not self.exiting)
         self.scan_action.setEnabled(not running and not self.exiting)
         self.statusBar().showMessage(message)
@@ -1063,12 +1208,24 @@ class Window(QMainWindow):
         if event.type() == QEvent.Type.WindowStateChange and self.isMinimized() and self.can_hide():
             QTimer.singleShot(0, self.hide)
 
+    def update_scan_caption(self) -> None:
+        title = "Проверяем порталы…" if self.running else "Проверить порталы"
+        self.run_button.setText(title if self.width() >= 1190 else "")
+        self.run_button.setToolTip(title + "\n" + self.meta.text())
+
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
         if hasattr(self, "preview"):
-            wide = self.width() >= 1290
-            self.preview.setVisible(wide)
-            self.feed_table.setColumnHidden(3, self.width() < 1110)
+            full = self.width() >= 1190
+            self.sidebar.setFixedWidth(226 if full else 66)
+            self.wordmark.setVisible(full)
+            self.meta.setVisible(full)
+            for index, name in enumerate(SECTIONS):
+                self.navigation.item(index).setText(name if full else "")
+            self.update_scan_caption()
+            wide = self.width() >= 1310 and self.height() >= 720
+            self.preview.setVisible(wide and self.feed_table.rowCount() > 0)
+            self.feed_table.setColumnHidden(3, self.width() < 1050 or (wide and self.width() < 1400))
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.shutdown_complete:
@@ -1114,15 +1271,15 @@ def configure_app(app: QApplication) -> None:
     app.setFont(QFont("Segoe UI" if sys.platform == "win32" else "DejaVu Sans", 10))
     palette = QPalette()
     for role, color in {
-        QPalette.ColorRole.Window: "#f4f6fb",
-        QPalette.ColorRole.WindowText: "#1e304e",
+        QPalette.ColorRole.Window: "#f2f5f7",
+        QPalette.ColorRole.WindowText: "#193749",
         QPalette.ColorRole.Base: "#ffffff",
         QPalette.ColorRole.AlternateBase: "#edf5f8",
         QPalette.ColorRole.Text: "#152e43",
         QPalette.ColorRole.Button: "#e3edf2",
         QPalette.ColorRole.ButtonText: "#152e43",
-        QPalette.ColorRole.Highlight: "#e2eafe",
-        QPalette.ColorRole.HighlightedText: "#20356b",
+        QPalette.ColorRole.Highlight: "#d6f1eb",
+        QPalette.ColorRole.HighlightedText: "#104944",
         QPalette.ColorRole.PlaceholderText: "#596f7d",
         QPalette.ColorRole.Link: "#00685d",
     }.items():

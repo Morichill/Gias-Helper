@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 # PDFium не допускает одновременных вызовов из разных потоков.
 _lock = threading.Lock()
@@ -51,6 +51,44 @@ def recognize(data: bytes, index: int) -> str:
                 pixels = b"".join(pixels[i : i + w] for i in range(0, len(pixels), bitmap.stride))
         finally:
             document.close()
+    return recognize_pixels(pixels, w, h)
+
+
+def recognize_image(data: bytes) -> str:
+    """Принять скан как есть. Проверить размеры до декодирования в память."""
+    from PySide6.QtCore import QBuffer, QIODevice, Qt
+    from PySide6.QtGui import QImage, QImageReader
+
+    source = QBuffer()
+    source.setData(data)
+    if not source.open(QIODevice.OpenModeFlag.ReadOnly):
+        raise ValueError("Не удалось открыть скан")
+    reader = QImageReader(source)
+    size = reader.size()
+    if reader.format().data() not in {b"png", b"jpeg"} or not size.isValid():
+        raise ValueError("Ожидается изображение PNG или JPEG")
+    if size.width() * size.height() > 32_000_000 or max(size.width(), size.height()) > 16000:
+        raise ValueError("Слишком большой скан")
+    reader.setAutoTransform(True)
+    image = reader.read()
+    if image.isNull():
+        raise ValueError("Повреждённое изображение")
+    if max(image.width(), image.height()) > 3500:
+        image = image.scaled(
+            3500,
+            3500,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+    gray = image.convertToFormat(QImage.Format.Format_Grayscale8)
+    width = gray.width()
+    buffer = cast(memoryview, gray.constBits())
+    stride = gray.bytesPerLine()
+    pixels = b"".join(buffer[i : i + width] for i in range(0, gray.height() * stride, stride))
+    return recognize_pixels(pixels, width, gray.height())
+
+
+def recognize_pixels(pixels: bytes, w: int, h: int) -> str:
     bundled = os.getenv("RB_BUNDLED_OCR")
     executable = bundled or (shutil.which("tesseract") if os.name != "nt" else None)
     if executable:

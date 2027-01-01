@@ -2,10 +2,12 @@
 
 from dataclasses import dataclass
 from datetime import date, datetime, time
+from functools import cached_property
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationError, field_validator
 
+from app.core.bid import CHECKS, BidPlan
 from app.core.config import MINSK
 from app.core.tabular import csv_text
 from app.core.text import norm
@@ -28,6 +30,41 @@ URGENCY_LABELS = {
     "none": "Без срока",
 }
 Urgency = Literal["overdue", "today", "soon", "later", "none"]
+PortfolioScope = Literal["active", "all", "attention", "changed", "high", "bid_review", "bid_done"]
+
+
+@dataclass(frozen=True)
+class BidReview:
+    label: str
+    status: Literal["bid_review", "bid_done", "inactive"] = "bid_review"
+
+
+def review_bid(tender: Tender) -> BidReview:
+    if tender.bid_plan is None:
+        return BidReview("", "inactive")
+    try:
+        plan = BidPlan.model_validate(tender.bid_plan)
+    except ValidationError:
+        return BidReview("Проверить данные")
+    if plan.decision == "decline":
+        return BidReview("Отказ", "inactive")
+    if plan.revision != tender.revision:
+        return BidReview("Сверить редакцию")
+    if any(file.revision != tender.revision for file in plan.files):
+        return BidReview("Сверить файлы")
+    scenario = plan.scenario()
+    if scenario is None:
+        return BidReview("Заполнить цены")
+    if scenario.at_risk:
+        return BidReview(f"Лотов с риском — {len(scenario.at_risk)}")
+    if not scenario.total.acceptable:
+        return BidReview(scenario.total.status)
+    completed = len(set(plan.checked))
+    if completed < len(CHECKS):
+        return BidReview(f"Проверено {completed}/{len(CHECKS)}")
+    if plan.decision == "review":
+        return BidReview("Принять решение")
+    return BidReview("Проверена", "bid_done")
 
 
 class FollowUp(Input):
@@ -59,6 +96,10 @@ class FollowUp(Input):
 class PortfolioEntry:
     tender: Tender
     tracking: FollowUp
+
+    @cached_property
+    def bid(self) -> BidReview:
+        return review_bid(self.tender)
 
     @property
     def changed(self) -> bool:
@@ -94,7 +135,7 @@ def portfolio_view(
     entries: list[PortfolioEntry],
     search: str,
     stage: Workflow | None,
-    scope: Literal["active", "all", "attention", "changed", "high"],
+    scope: PortfolioScope,
     now: datetime,
 ) -> list[PortfolioEntry]:
     terms = norm(search).split()
@@ -111,9 +152,13 @@ def portfolio_view(
             continue
         if scope == "high" and tracking.priority != "high":
             continue
+        if scope in ("bid_review", "bid_done") and (
+            tender.workflow not in (Workflow.NEW, Workflow.IN_PROGRESS) or entry.bid.status != scope
+        ):
+            continue
         corpus = norm(" ".join((
             tender.external_id, tender.title, tender.buyer_name, tender.buyer_unp or "",
-            tracking.action, tracking.notes, *tracking.tags,
+            tracking.action, tracking.notes, entry.bid.label, *tracking.tags,
         )))
         if all(term in corpus for term in terms):
             result.append(entry)
@@ -144,14 +189,14 @@ def portfolio_csv(entries: list[PortfolioEntry], now: datetime) -> str:
             PORTFOLIO_STATES[tender.workflow], PRIORITIES[details.priority], ", ".join(details.tags),
             details.action, str(details.due or ""), when, deadline[1] if deadline else "",
             URGENCY_LABELS[entry.urgency(now)], str(tender.revision), str(details.seen_revision),
-            details.notes, tender.url,
+            details.notes, tender.url, entry.bid.label,
         )
 
     return csv_text(
         (
             "Площадка", "Номер", "Закупка", "Заказчик", "Этап", "Приоритет", "Метки",
             "Следующее действие", "Личный срок", "Ближайший срок", "Источник срока", "Срочность",
-            "Редакция закупки", "Просмотренная редакция", "Заметки", "Ссылка",
+            "Редакция закупки", "Просмотренная редакция", "Заметки", "Ссылка", "Проверка заявки",
         ),
         map(row, entries),
     )
