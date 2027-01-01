@@ -1,0 +1,17 @@
+{
+    "start_utc":  "2027-01-01T20:24:45.0148471Z",
+    "os":  "Microsoft Windows 11 Enterprise LTSC Evaluation",
+    "windows_version":  "10.0.26100",
+    "build_revision":  1742,
+    "architecture":  "x86-64",
+    "interactive_desktop":  true,
+    "installer_sha256":  "A6ED5D831294C4BB4B7BC1690B4C15011B4E4A2D4DBBEF75BCCA884DAED853C1",
+    "installer_size_bytes":  277606700,
+    "python_commands":  [
+
+                        ],
+    "python_registry_count":  0,
+    "python_appx_count":  0,
+    "python_files_count":  0,
+    "preexisting_app_count":  0
+}

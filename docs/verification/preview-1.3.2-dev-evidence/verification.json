@@ -1,0 +1,29 @@
+﻿{
+    "system":  "Microsoft Windows 11 Enterprise LTSC Evaluation",
+    "windows_version":  "10.0.26100",
+    "installer_sha256":  "A6ED5D831294C4BB4B7BC1690B4C15011B4E4A2D4DBBEF75BCCA884DAED853C1",
+    "python_preflight_clear":  true,
+    "python_excluded_from_path":  true,
+    "installation":  "passed",
+    "desktop_shortcut":  "passed",
+    "start_menu_shortcut":  "passed",
+    "launch_from_shortcut":  "passed",
+    "uninstall":  "passed",
+    "runtime":  {
+                    "frozen":  true,
+                    "python_executable":  "C:\\Users\\ReleaseTest\\AppData\\Local\\RBPreview132CleanQA\\program\\RBTenderMonitor.exe",
+                    "schema":  "0005",
+                    "chromium":  "161.0.8219.4",
+                    "tabs":  7,
+                    "seller":  true,
+                    "buyer":  true,
+                    "portfolio":  true,
+                    "purchase_spec":  true,
+                    "procurement_price":  true,
+                    "quotations":  true,
+                    "bid_costs":  true,
+                    "bid_package":  true,
+                    "expert":  true,
+                    "ocr":  "ПРОВЕРКА ЗАКУПКИ"
+                }
+}

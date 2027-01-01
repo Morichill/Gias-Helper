@@ -20,6 +20,8 @@
 
 **Проверка Windows.** Опубликованный установщик v1.3.1 проверен на чистой Windows 11 Enterprise LTSC x86‑64 (сборка 26100.1742) без системного Python. Прошли установка, запуск с ярлыка на рабочем столе, проверка встроенного Chromium и удаление. [Обновлённый отчёт релиза](https://github.com/Morichill/Gias-Helper/releases/download/v1.3.1/verification-report.md) · [Журналы проверки на чистой Windows 11](https://github.com/Morichill/Gias-Helper/releases/download/v1.3.1/verification-windows11-x64-clean.zip)
 
+**Preview 1.3.2-dev.** `Setup.exe` прошёл установку, запуск с ярлыка на рабочем столе, проверку встроенного Chromium и удаление на чистой Windows 11 Enterprise LTSC x86‑64 (сборка 26100.1742) без системного Python. [Отчёт, журналы и SHA‑256](docs/verification/preview-1.3.2-dev.md)
+
 Установщики включают Python, Qt и Chromium Headless Shell. Для мониторинга порталов требуется интернет. Windows-версия включает Tesseract и 7-Zip, пакет Ubuntu устанавливает системные зависимости через `apt`.
 
 **Windows.** Запустите скачанный установщик и откройте RB Tender Monitor через ярлык на рабочем столе или меню «Пуск». Удаление доступно через «Установленные приложения». Данные хранятся в `%LOCALAPPDATA%\RB Tender Monitor`.

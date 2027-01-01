@@ -1,0 +1,17 @@
+{
+  "frozen": true,
+  "python_executable": "C:\\Users\\ReleaseTest\\AppData\\Local\\RBPreview132CleanQA\\program\\RBTenderMonitor.exe",
+  "schema": "0005",
+  "chromium": "161.0.8219.4",
+  "tabs": 7,
+  "seller": true,
+  "buyer": true,
+  "portfolio": true,
+  "purchase_spec": true,
+  "procurement_price": true,
+  "quotations": true,
+  "bid_costs": true,
+  "bid_package": true,
+  "expert": true,
+  "ocr": "ПРОВЕРКА ЗАКУПКИ"
+}
